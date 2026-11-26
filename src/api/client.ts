@@ -5,6 +5,10 @@ import type {
   GameResolutionProfile,
   RecentFolderItem,
   Status,
+  VodArchiveType,
+  VodCatalogItem,
+  VodCatalogResponse,
+  VodDownloadRequest,
 } from "../types";
 
 export class ApiClientError extends Error {
@@ -240,6 +244,41 @@ export const vodApi = {
   emergencyReset(): Promise<{ status: string }> {
     return requestJson("/api/reset", {
       method: "POST",
+    });
+  },
+
+  queryVodCatalog(
+    params: {
+      query: string;
+      type?: VodArchiveType;
+      limit?: number;
+      after?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<VodCatalogResponse> {
+    const search = new URLSearchParams();
+    search.set("q", params.query);
+    if (params.type) search.set("type", params.type);
+    if (params.limit) search.set("limit", String(params.limit));
+    if (params.after) search.set("after", params.after);
+    return requestJson<VodCatalogResponse>(`/api/vods/catalog?${search.toString()}`, {
+      signal,
+    });
+  },
+
+  getVodDetails(vodId: string): Promise<VodCatalogItem> {
+    return requestJson<VodCatalogItem>(`/api/vods/${encodeURIComponent(vodId)}`);
+  },
+
+  startVodDownload(payload: VodDownloadRequest): Promise<{
+    success: boolean;
+    taskId: string;
+    folderPath: string;
+    sliceCount: number;
+  }> {
+    return requestJson("/api/vods/download", {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   },
 };

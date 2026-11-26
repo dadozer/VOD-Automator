@@ -135,6 +135,10 @@ export const defaultConfig: Config = {
   longGameAutospliceEnabled: true,
   longGameAutospliceTriggerHours: 9,
   longGameAutospliceCutHours: 8,
+  preStreamChatEnabled: true,
+  preStreamChatDynamicLookback: true,
+  preStreamChatMaxMessages: 45,
+  preStreamChatLookbackMins: 60,
   tdPath: "C:\\TwitchDownloader\\TwitchDownloaderCLI.exe",
   chatRender: {
     syncOffset: -2.5,
@@ -439,6 +443,21 @@ export function loadConfigFromDisk(): Config {
       if (!merged.channelCaptureModes || typeof merged.channelCaptureModes !== "object") {
         merged.channelCaptureModes = {};
       }
+
+      if (typeof merged.preStreamChatEnabled !== "boolean") {
+        merged.preStreamChatEnabled = true;
+      }
+      if (typeof merged.preStreamChatDynamicLookback !== "boolean") {
+        merged.preStreamChatDynamicLookback = true;
+      }
+      const rawMaxPreStream = parseInt(String(merged.preStreamChatMaxMessages ?? 45), 10);
+      merged.preStreamChatMaxMessages = Number.isFinite(rawMaxPreStream)
+        ? Math.max(5, Math.min(150, rawMaxPreStream))
+        : 45;
+      const rawLookbackMins = parseInt(String(merged.preStreamChatLookbackMins ?? 60), 10);
+      merged.preStreamChatLookbackMins = Number.isFinite(rawLookbackMins)
+        ? Math.max(5, Math.min(10080, rawLookbackMins))
+        : 60;
 
       if (
         candidate !== CONFIG_FILE ||

@@ -11,12 +11,14 @@ import {
   Folder,
   Gamepad2,
   Key,
+  MessageSquare,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Scissors,
   Trash2,
+  Wrench,
 } from "lucide-react";
 import type { Config, GameResolutionProfile } from "../types";
 import { cleanChannel } from "../utils/formatters";
@@ -35,6 +37,7 @@ interface SettingsViewProps {
   onSaveConfig: (e: React.FormEvent) => void;
   onDiscardChanges: () => void;
   onOpenFolder: (folderPath?: string) => void;
+  onOpenRecoverFolderModal: () => void;
   onOpenManualRenderModal: () => void;
   onRequestReboot: () => void;
   onShowToast: (text: string, type?: "success" | "info" | "error", title?: string) => void;
@@ -52,6 +55,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSaveConfig,
   onDiscardChanges,
   onOpenFolder,
+  onOpenRecoverFolderModal,
   onOpenManualRenderModal,
   onRequestReboot,
   onShowToast,
@@ -471,6 +475,184 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
               )}
+            </div>
+
+            {/* Pre-Stream Chat Seeding (Frame 0:00) */}
+            <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="prestream-chat-toggle"
+                    className="text-sm font-semibold text-white flex items-center gap-2 cursor-pointer"
+                  >
+                    <MessageSquare className="w-4 h-4 text-purple-400" />
+                    Pre-Stream Chat Seeding (Frame 0:00)
+                  </label>
+                  <p className="text-xs text-gray-400 leading-relaxed">
+                    Captures a one-shot snapshot of recent waiting-room chat at go-live (without monitoring offline chat 24/7), prefixes each pre-stream message with its relative age (e.g.{" "}
+                    <code className="text-purple-300 font-mono">[-14m]</code>,{" "}
+                    <code className="text-purple-300 font-mono">[-2h 15m]</code>), and inserts a highlighted{" "}
+                    <code className="text-red-300 font-mono">LIVE — Stream went live —</code>{" "}
+                    divider before live broadcast messages.
+                  </p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer shrink-0 mt-0.5">
+                  <input
+                    id="prestream-chat-toggle"
+                    type="checkbox"
+                    checked={config.preStreamChatEnabled ?? true}
+                    onChange={(e) =>
+                      onUpdateDraftConfig({
+                        ...config,
+                        preStreamChatEnabled: e.target.checked,
+                      })
+                    }
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-white/10 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-600" />
+                </label>
+              </div>
+
+              {(config.preStreamChatEnabled ?? true) && (() => {
+                const isDynamicLookback = config.preStreamChatDynamicLookback ?? true;
+                const renderHeight = Number(config.chatRender?.height) || 800;
+                const renderFontSize = Number(config.chatRender?.fontSize) || 24;
+                const approxFillMsgs = Math.max(
+                  10,
+                  Math.ceil(renderHeight / Math.max(14, renderFontSize * 1.45)) + 4
+                );
+                const rawLookbackVal = Number(config.preStreamChatLookbackMins ?? 60);
+                const formattedLookback =
+                  !Number.isFinite(rawLookbackVal) || rawLookbackVal < 60
+                    ? `${Number.isFinite(rawLookbackVal) ? rawLookbackVal : 60} min`
+                    : rawLookbackVal % 1440 === 0
+                    ? `${rawLookbackVal / 1440}d`
+                    : rawLookbackVal % 60 === 0
+                    ? `${rawLookbackVal / 60}h`
+                    : `${Math.floor(rawLookbackVal / 60)}h ${rawLookbackVal % 60}m`;
+
+                return (
+                  <div className="pt-3 border-t border-white/5 space-y-4">
+                    <div className="flex items-start justify-between gap-4 pb-3 border-b border-white/5">
+                      <div className="space-y-0.5">
+                        <label
+                          htmlFor="prestream-dynamic-toggle"
+                          className="text-xs font-semibold text-gray-200 cursor-pointer"
+                        >
+                          Dynamic Window Fill
+                        </label>
+                        <p className="text-xs text-gray-500 leading-relaxed">
+                          If fewer than Max Pre-Stream Messages exist within the preferred lookback window, automatically reach further back through recent chat history so quiet waiting rooms still fill the render window.
+                        </p>
+                      </div>
+                      <label className="relative inline-flex items-center cursor-pointer shrink-0 mt-0.5">
+                        <input
+                          id="prestream-dynamic-toggle"
+                          type="checkbox"
+                          checked={isDynamicLookback}
+                          onChange={(e) =>
+                            onUpdateDraftConfig({
+                              ...config,
+                              preStreamChatDynamicLookback: e.target.checked,
+                            })
+                          }
+                          className="sr-only peer"
+                        />
+                        <div className="w-10 h-5 bg-white/10 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-purple-600" />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                          <MessageSquare className="w-3.5 h-3.5 text-purple-400" /> Max Pre-Stream Messages
+                        </label>
+                        <p className="text-xs text-gray-500 tabular-nums">
+                          Target Frame 0:00 fill (5–150 · ~{approxFillMsgs}+ msgs fill a {renderHeight}px window at {renderFontSize}px font)
+                        </p>
+                        <input
+                          type="number"
+                          min="5"
+                          max="150"
+                          value={config.preStreamChatMaxMessages ?? 45}
+                          onChange={(e) =>
+                            onUpdateDraftConfig({
+                              ...config,
+                              preStreamChatMaxMessages: e.target.value as any,
+                            })
+                          }
+                          onBlur={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            const val = Number.isFinite(parsed)
+                              ? Math.max(5, Math.min(150, parsed))
+                              : 45;
+                            onUpdateDraftConfig({
+                              ...config,
+                              preStreamChatMaxMessages: val,
+                            });
+                          }}
+                          className="w-full bg-[#0a0a0c] border border-white/10 rounded-lg px-3 py-2 text-sm sm:text-base font-mono tabular-nums focus:outline-none focus:border-purple-500/50 transition-colors text-white"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-purple-400" />{" "}
+                          {isDynamicLookback
+                            ? "Preferred Lookback Window (Minutes)"
+                            : "Strict Max Pre-Stream Age (Minutes)"}
+                        </label>
+                        <p className="text-xs text-gray-500">
+                          {isDynamicLookback
+                            ? "Prioritizes messages inside this window, expanding further back if under-filled (5–10080)"
+                            : "Strictly ignores waiting-room chat older than this cutoff before go-live (5–10080)"}
+                        </p>
+                        <input
+                          type="number"
+                          min="5"
+                          max="10080"
+                          value={config.preStreamChatLookbackMins ?? 60}
+                          onChange={(e) =>
+                            onUpdateDraftConfig({
+                              ...config,
+                              preStreamChatLookbackMins: e.target.value as any,
+                            })
+                          }
+                          onBlur={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            const val = Number.isFinite(parsed)
+                              ? Math.max(5, Math.min(10080, parsed))
+                              : 60;
+                            onUpdateDraftConfig({
+                              ...config,
+                              preStreamChatLookbackMins: val,
+                            });
+                          }}
+                          className="w-full bg-[#0a0a0c] border border-white/10 rounded-lg px-3 py-2 text-sm sm:text-base font-mono tabular-nums focus:outline-none focus:border-purple-500/50 transition-colors text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="px-3 py-2 bg-purple-500/10 border border-purple-500/20 rounded-lg text-xs text-purple-300 flex items-center gap-2 tabular-nums">
+                      <MessageSquare className="w-4 h-4 shrink-0 text-purple-400" />
+                      <span>
+                        Active Policy: Seeds up to{" "}
+                        <strong>{config.preStreamChatMaxMessages ?? 45}</strong> waiting-room messages stamped with relative timestamps (e.g.{" "}
+                        <code className="font-mono text-purple-200">[-14m]</code>)
+                        {isDynamicLookback ? (
+                          <>
+                            , prioritizing the last <strong>{formattedLookback}</strong> and dynamically expanding further back whenever chat is quiet
+                          </>
+                        ) : (
+                          <>
+                            {" "}strictly within the last <strong>{formattedLookback}</strong> before go-live
+                          </>
+                        )}
+                        , followed by the <strong>LIVE — Stream went live —</strong> divider and active pre-stream Predictions / Pinned Messages.
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </>
         )}
@@ -1721,6 +1903,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
       </form>
+
+      {/* Folder Video Recovery Card */}
+      <div className="bg-[#141416] border border-white/10 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h4 className="text-sm font-bold text-white flex items-center gap-2">
+            <Wrench className="w-4 h-4 text-purple-400" />
+            Folder Video Recovery
+          </h4>
+          <p className="text-xs text-gray-400 mt-1">
+            Manually scan and stitch uncompiled raw segment files inside an existing recording folder if a previous session was interrupted.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenRecoverFolderModal}
+          className="flex items-center justify-center gap-2 bg-white/5 hover:bg-white/10 text-gray-200 border border-white/10 hover:border-purple-500/30 px-4 py-2.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
+        >
+          <Wrench className="w-3.5 h-3.5 text-purple-400" />
+          <span>Recover Folder Video...</span>
+        </button>
+      </div>
 
       {/* Emergency Reset Card */}
       <div className="bg-red-950/15 border border-red-500/20 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

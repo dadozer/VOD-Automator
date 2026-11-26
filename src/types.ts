@@ -99,6 +99,10 @@ export interface Config {
   longGameAutospliceEnabled?: boolean;
   longGameAutospliceTriggerHours?: number;
   longGameAutospliceCutHours?: number;
+  preStreamChatEnabled?: boolean;
+  preStreamChatDynamicLookback?: boolean;
+  preStreamChatMaxMessages?: number;
+  preStreamChatLookbackMins?: number;
   tdPath?: string;
   chatRender?: ChatRenderConfig;
 }
@@ -140,6 +144,10 @@ export interface VodBackfillStitchJob {
   outputSuffix?: string;
   chatFilePath?: string;
   captureMode: CaptureMode;
+  customOutputBaseName?: string;
+  customChunkRange?: { startIdx: number; endIdx: number };
+  autoRenderOverride?: boolean;
+  customRenderDimensions?: { width: number; height: number };
 }
 
 export interface LiveSegmentStitchJob {
@@ -328,6 +336,7 @@ export interface ActiveDownloadSession {
   chatExistingIds?: Set<string>;
   eventExistingIds?: Set<string>;
   activeChatBackfillPromise?: Promise<void> | null;
+  preStreamSeedComments?: any[];
   inFlightSegmentDownloads?: Map<number, Promise<void>>;
   latestSegmentUrls?: Map<number, string>;
   initialTimelineAnchored?: boolean;
@@ -440,3 +449,75 @@ export type TelemetrySseEvent =
   | { type: 'tasks'; activeTasks: ActiveTask[] }
   | { type: 'sessions'; payload: SessionsDeltaPayload }
   | { type: 'config'; config: Config };
+
+export type VodArchiveType = 'ARCHIVE' | 'HIGHLIGHT' | 'UPLOAD';
+
+export interface VodChapterMoment {
+  id: string;
+  gameName: string;
+  startOffsetSec: number;
+  durationSec: number;
+}
+
+export interface VodLocalMatch {
+  exists: boolean;
+  folderPath?: string;
+  folderName?: string;
+  mp4Count: number;
+  jsonCount: number;
+}
+
+export interface VodCatalogItem {
+  vodId: string;
+  broadcastId?: string;
+  channelLogin: string;
+  channelDisplayName: string;
+  streamerId: string;
+  title: string;
+  createdAt: string;
+  lengthSeconds: number;
+  viewCount: number;
+  thumbnailUrl: string;
+  archiveType: VodArchiveType;
+  primaryGame: string;
+  restrictionType?: string | null;
+  isLiveInProgress: boolean;
+  isActivelyRecording: boolean;
+  localMatch: VodLocalMatch;
+  chapters: VodChapterMoment[];
+}
+
+export interface VodCatalogResponse {
+  mode: 'channel' | 'single_vod';
+  channelLogin: string;
+  channelDisplayName?: string;
+  streamerId?: string;
+  isChannelLive: boolean;
+  liveStreamId?: string;
+  archiveType: VodArchiveType;
+  items: VodCatalogItem[];
+  nextCursor: string | null;
+  hasNextPage: boolean;
+}
+
+export interface VodDownloadSliceInput {
+  label?: string;
+  gameName?: string;
+  startOffsetSec: number;
+  endOffsetSec?: number;
+  renderWidth?: number;
+  renderHeight?: number;
+}
+
+export interface VodDownloadRequest {
+  vodId: string;
+  channelLogin?: string;
+  scope: 'full' | 'chapters' | 'range';
+  captureMode: CaptureMode;
+  autoRenderChat: boolean;
+  applyChapterBuffer?: boolean;
+  slices?: VodDownloadSliceInput[];
+  renderWidth?: number;
+  renderHeight?: number;
+}
+

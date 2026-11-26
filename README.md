@@ -1,6 +1,6 @@
 # VOD Automator
 
-**VOD Automator** (`v6.0.0`) is a local, self-hosted Twitch livestream & chat recording appliance built with Node.js, TypeScript, and React. It monitors up to two Twitch channels simultaneously, captures source-quality video segments (including **1440p60 HEVC / Enhanced Broadcasting CMAF** and **1080p60 H.264 MPEG-TS**) alongside full-spectrum IRCv3 + Twitch Hermes broadcast events (with 1st-party Twitch emotes, Twitch badges, BTTV, FFZ, 7TV, and Giphy emotes embedded directly for offline/archival rendering), supports modular per-channel capture (`Video + Chat`, `Video Only`, or `Chat Only`), automatically slices broadcasts by game category, backfills missed VOD footage when joining mid-stream, and renders synchronized chat overlay videos via `ChatRenderCLI` (or legacy `TwitchDownloaderCLI`) with per-game resolution profiles.
+**VOD Automator** (`v6.2.7`) is a local, self-hosted Twitch livestream & chat recording appliance built with Node.js, TypeScript, and React. It monitors up to two Twitch channels simultaneously, includes an on-demand **VOD Browser** for downloading historical broadcasts, chapters, and chat from any channel, captures source-quality video segments (including **1440p60 HEVC / Enhanced Broadcasting CMAF** and **1080p60 H.264 MPEG-TS**) alongside full-spectrum IRCv3 + Twitch Hermes broadcast events (with 1st-party Twitch emotes, Twitch badges, BTTV, FFZ, 7TV, and Giphy emotes embedded directly for offline/archival rendering), pre-populates Frame `0:00` with waiting-room chat and a highlighted Go-Live divider at stream start, supports modular per-channel capture (`Video + Chat`, `Video Only`, or `Chat Only`), automatically slices broadcasts by game category, backfills missed VOD footage when joining mid-stream, and renders synchronized chat overlay videos via `ChatRenderCLI` (or legacy `TwitchDownloaderCLI`) with per-game resolution profiles.
 
 ---
 
@@ -13,6 +13,7 @@
     - **WebSocket 1 — Twitch IRCv3 (`wss://irc-ws.chat.twitch.tv:443`):** Captures enriched `PRIVMSG` (First-Time Chatter, Returning Chatter, Highlighted Messages, Threaded Replies, Bits/Cheers, Hype Chat, Gigantified Emotes, Shared Chat), `USERNOTICE` (Subscriptions, Resubs, Gift Subs, Community Mystery Gifts, Raids, Announcements, Watch Streaks), and Moderation (`CLEARCHAT`, `CLEARMSG`, `ROOMSTATE`).
     - **WebSocket 2 — Twitch Hermes Gateway (`wss://hermes.twitch.tv/v1`):** Captures real-time ~1s channel Predictions (`predictions-channel-v1`), Polls (`polls`), Pinned Chat Messages (`pinned-chat-updates-v1`), Channel Point Redemptions (`community-points-channel-v1`), Hype Trains (`hype-train-events-v1`), and Outgoing Raids (`raid`) with server `keepalive` watchdog monitoring, hitless `reconnect` URL migration, and active overlay state carry-over across game splices.
     - **Append-Only NDJSON Live Journals & Unified `ChatSliceCompiler`:** Streams live messages and overlay events into crash-safe `.comments.jsonl` and `.events.jsonl` journals with zero event-loop blocking during 10+ hour broadcasts, compiling clean zero-indexed `.json` archives on demand via `compileChatSlice()`.
+    - **One-Shot Pre-Stream Chat Seeding at Frame `0:00` & Go-Live Divider:** Without monitoring offline chat 24/7, takes an on-demand paginated snapshot of recent waiting-room IRCv3 chat (`recent-messages.robotty.de` with Twitch GraphQL `recentChatMessages` supplementation) plus active pre-stream Predictions and Pinned Chat at go-live, dynamically expands further back through chat history on quiet channels to fill the render window, stamps every pre-stream message with a compact relative age prefix (e.g. `[-14m]`, `[-2h 15m]`), prunes pre-stream deleted/timed-out spam, and inserts an explicit `LIVE — Stream went live —` highlighted boundary line before live broadcast messages.
     - **Full `ChatRenderCLI` Integration & Legacy `TwitchDownloaderCLI` Compatibility:** Enriched `PRIVMSG` and `USERNOTICE` entries populate native `user_notice_params`, `bits_spent`, and `event_data` inside `comments[]`, while non-chat moderation and overlay updates reside in top-level `"events": [...]`. Supports all `ChatRenderCLI` flags (`--prediction-mode`, `--poll-mode`, `--pinned-chat-mode`, `--hype-train-mode`, `--moderation-mode`, `--jobs`, `--image-cache-mb`, `--highlight-users`, etc.) with automatic fallback if a legacy binary is used. Automatically includes the monitored channel's broadcaster login in `--highlight-users` when user highlighting is enabled. See [`docs/CHAT_EVENT_SCHEMA_SPEC.md`](docs/CHAT_EVENT_SCHEMA_SPEC.md) for the formal Renderer Integration Specification.
 - **Twitch Enhanced Broadcasting (1440p60 HEVC / CMAF) & Session Manifests**
   - Automatically advertises `av1,h265,h264` capabilities to Twitch Usher and selects the highest pixel-area, framerate, and bitrate source stream.
@@ -31,6 +32,9 @@
   - **Mid-Stream Join Prompt:** Joining a broadcast that is already live prompts to backfill the **Full VOD**, **Current Game Only** (using Twitch VOD chapter markers), or **No Backfill** (with a 60-second AFK auto-selection timer so unattended starts never stall).
   - **Downtime / Restart Gap Recovery:** Automatically detects missed segments after a system reboot or network drop and offers seamless VOD backfill of the interrupted game segment.
   - **Strict VOD vs. Live Isolation:** Standalone VOD backfills (`vod_seq_*.ts`) and live segments (`seq_*.ts`) are never interleaved into the same container, preventing timestamp and discontinuity corruption.
+- **On-Demand `VOD Browser` (Replaces Standalone `TwitchDownloader` VOD Lookups)**
+  - One-click quick-select buttons for monitored channels plus instant lookup for any Twitch channel handle (`Archives`, `Highlights`, `Uploads`) or direct Twitch VOD URL / ID.
+  - Inspects multi-game VOD chapters inline, flags broadcasts that are currently live or already saved locally in `savePath`, and downloads **Full VODs**, **Selected Game Chapters**, or **Custom Timestamp Ranges** (`Video + Chat`, `Video Only`, or `Chat Only`) with optional **Auto-Render Chat** using per-game resolution profiles.
 - **Automated & Custom Chat Rendering with Per-Game Resolution Profiles (`ChatRenderCLI` / `TwitchDownloaderCLI`)**
   - Probes exact container durations via `ffprobe` / `ffmpeg` and normalizes chat offsets with codec-specific sync presets (`-2.5s` for H.264 1080p, `-7.5s` for HEVC 1440p) and long-broadcast clock drift compensation.
   - **Per-Game Chat Render Resolution Profiles:** Configure custom `Width × Height` overrides for specific Twitch categories in **Settings → Render: Video & Output**, or click the active game badge directly on a live broadcast card to set or update that game's render resolution on the fly. Automatically applied by mid-stream, end-of-stream, and VOD backfill Auto-Render, as well as the Task Queue and Manual Chat Render modals.
@@ -136,19 +140,22 @@ downloads/
 │   ├── utils/
 │   │   └── formatters.ts             # Shared formatting & game-profile matching utilities
 │   ├── components/
-│   │   ├── Sidebar.tsx               # Navigation rail, live SSE badge, disk health & Start/Stop Monitor controls
+│   │   ├── Sidebar.tsx               # Navigation rail, live SSE badge, disk health & workspace switching
 │   │   ├── LivestreamMonitorView.tsx # Channel cards, inline handle editing, backfill prompts & active capture status
+│   │   ├── VodBrowserView.tsx        # On-demand channel/URL VOD catalog, chapter/timestamp slicer & download studio
 │   │   ├── TaskQueuePanel.tsx        # Active/completed remux & chat render tasks with folder & cancel actions
 │   │   ├── SettingsView.tsx          # General, Render: Video & Output, and Render: Chat & Events tabs
 │   │   ├── SystemLogView.tsx         # Real-time log viewer with search & category filtering
 │   │   └── modals/                   # SpliceModal, TaskRenderModal, ManualRenderModal, QuickGameProfileModal, RecoverFolderModal & ConfirmModals
 │   ├── routes/
-│   │   └── api.ts                    # REST control endpoints + GET /api/events real-time SSE telemetry stream
+│   │   └── api.ts                    # REST control + /api/vods/* catalog/download routes + GET /api/events SSE stream
 │   └── services/
 │       ├── download.ts               # Live monitoring loop, HLS/CMAF segment acquisition, game switch & manual splice coordinator
 │       ├── vodBackfill.ts            # Mid-stream & downtime VOD playlist backfill downloader and timeline slicer
+│       ├── vodBrowser.ts             # Standalone VOD Browser catalog search, local folder matcher & multi-slice downloader
 │       ├── video.ts                  # Typed CompilationJobSpec worker queue, fMP4/MPEG-TS FFmpeg remuxer & fast-path chat_only jobs
 │       ├── chat.ts                   # Live IRCv3 WebSocket, append-only .jsonl journals, VOD chat GQL & ChatRenderCLI runner
+│       ├── preStreamChat.ts          # One-shot go-live waiting-room IRC/GQL snapshot, Frame 0:00 seed & Go-Live divider
 │       ├── hermesClient.ts           # Twitch Hermes WebSocket client (wss://hermes.twitch.tv/v1) for 1s live overlays
 │       ├── chatCompiler.ts           # Unified ChatSliceCompiler (offset normalization, clock drift scaling & overlay carry-over)
 │       ├── sessionManifest.ts        # Authoritative session_manifest.json & append-only segments.jsonl ledger

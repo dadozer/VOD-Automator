@@ -6,6 +6,7 @@ import { useTelemetryStream } from "./hooks/useTelemetryStream";
 import { cleanChannel, resolveClientGameProfile } from "./utils/formatters";
 import { Sidebar, type AppTab } from "./components/Sidebar";
 import { LivestreamMonitorView } from "./components/LivestreamMonitorView";
+import { VodBrowserView } from "./components/VodBrowserView";
 import { SettingsView } from "./components/SettingsView";
 import { SystemLogView } from "./components/SystemLogView";
 import {
@@ -191,8 +192,16 @@ export default function App() {
       if (navigator.clipboard && targetFolder) {
         navigator.clipboard.writeText(targetFolder).catch(() => {});
       }
+      if (res?.success === false) {
+        showToast(
+          `Could not launch Explorer (${res.error || "desktop session unavailable"}). Path copied to clipboard: ${targetFolder}`,
+          "error",
+          "File Manager"
+        );
+        return;
+      }
       showToast(
-        `Opening folder: ${targetFolder} (path copied to clipboard)`,
+        `Opened folder: ${targetFolder}`,
         "info",
         "File Manager"
       );
@@ -940,7 +949,6 @@ export default function App() {
               isManualSplicing={isManualSplicing}
               pendingTaskActions={pendingTaskActions}
               isDismissingCompleted={isDismissingCompleted}
-              onOpenRecoverFolderModal={openRecoverFolderModal}
               onOpenManualRenderModal={openManualRenderModal}
               onOpenFolder={handleOpenFolder}
               onAssignOrRenameChannel={handleAssignOrRenameChannel}
@@ -958,6 +966,20 @@ export default function App() {
             />
           )}
 
+          {activeTab === "vod_browser" && (
+            <VodBrowserView
+              config={config}
+              status={status}
+              pendingTaskActions={pendingTaskActions}
+              onOpenFolder={handleOpenFolder}
+              onOpenQuickGameProfile={openQuickGameProfile}
+              onTaskAction={handleTaskAction}
+              onConfirmCancelRender={(task) => setCancelRenderConfirmTask(task)}
+              onRefreshStatus={refreshStatus}
+              onShowToast={showToast}
+            />
+          )}
+
           {activeTab === "settings" && (
             <SettingsView
               config={config}
@@ -971,6 +993,7 @@ export default function App() {
               onSaveConfig={handleSaveConfig}
               onDiscardChanges={() => refreshConfig()}
               onOpenFolder={handleOpenFolder}
+              onOpenRecoverFolderModal={openRecoverFolderModal}
               onOpenManualRenderModal={openManualRenderModal}
               onRequestReboot={() => setShowRebootConfirm(true)}
               onShowToast={showToast}

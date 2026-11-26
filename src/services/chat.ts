@@ -20,8 +20,12 @@ import {
   getCommentsJournalPath,
   getChatSessionHeaderPath,
   hasChatSource,
+  enqueueBroadcastEventWrite,
+  flushBroadcastEventWrites,
   readBroadcastEventsForChatFile,
   sliceAndCarryOverBroadcastEvents,
+  applySyncOffsetToEvents,
+  applySyncOffsetToComments,
   findLastCompleteCommentEnd,
   extractChatCommentsFallback,
   safeParseChatData,
@@ -31,6 +35,7 @@ import {
   writeJsonAtomic,
   sealMasterChatFileFromJournal
 } from "./chatCompiler";
+import { fetchPreStreamSnapshot, isFrameZeroSeededComment } from "./preStreamChat";
 
 import type { ChatBroadcastEvent } from "../types";
 
@@ -39,8 +44,11 @@ export {
   getCommentsJournalPath,
   getChatSessionHeaderPath,
   hasChatSource,
+  flushBroadcastEventWrites,
   readBroadcastEventsForChatFile,
   sliceAndCarryOverBroadcastEvents,
+  applySyncOffsetToEvents,
+  applySyncOffsetToComments,
   findLastCompleteCommentEnd,
   extractChatCommentsFallback,
   safeParseChatData,
@@ -92,14 +100,21 @@ export function parseIrcMessage(raw: string) {
 
   let channel = "";
   let message = "";
-  const space4 = rest3.indexOf(' :');
+  const trimmedRest3 = rest3.trimStart();
+  const space4 = trimmedRest3.indexOf(' :');
   if (space4 !== -1) {
-    channel = rest3.substring(0, space4).trim();
-    message = rest3.substring(space4 + 2);
-  } else if (rest3.startsWith(':')) {
-    message = rest3.substring(1);
+    channel = trimmedRest3.substring(0, space4).trim();
+    message = trimmedRest3.substring(space4 + 2);
+  } else if (trimmedRest3.startsWith(':')) {
+    message = trimmedRest3.substring(1);
   } else {
-    channel = rest3.trim();
+    const paramSep = trimmedRest3.indexOf(' ');
+    if (paramSep !== -1) {
+      channel = trimmedRest3.substring(0, paramSep).trim();
+      message = trimmedRest3.substring(paramSep + 1).trimStart();
+    } else {
+      channel = trimmedRest3.trim();
+    }
   }
 
   const tags: Record<string, string> = {};
@@ -142,7 +157,7 @@ export function appendBroadcastEvent(channelLogin: string, event: ChatBroadcastE
   const sidecarPath = session.eventsFilePath || (session.chatFilePath ? getEventsSidecarPath(session.chatFilePath) : "");
   if (sidecarPath) {
     session.eventsFilePath = sidecarPath;
-    fs.promises.appendFile(sidecarPath, JSON.stringify(event) + "\n", "utf8").catch(() => {});
+    enqueueBroadcastEventWrite(sidecarPath, event);
   }
 }
 
@@ -589,6 +604,311 @@ export function buildFragments(message: string, emotesTag: string) {
   }
 
   /**
+   * Downloads Twitch VOD comments for a specific `vodId` and `[startOffsetSec, endOffsetSec]` window,
+   * normalizes `content_offset_seconds` to `0.0s` relative to `startOffsetSec`, embeds 1st-party Twitch
+   * emotes/badges + 3rd-party 7TV/BTTV/FFZ/Giphy emotes, and writes a TwitchDownloader/ChatRenderCLI
+   * schema-compliant `.json` file atomically.
+   */
+  export async function downloadTargetVodChatSlice(params: {
+    vodId: string;
+    channelLogin: string;
+    streamerId: string | number;
+    vodTitle: string;
+    vodCreatedAt: string;
+    vodTotalLengthSec: number;
+    gameName: string;
+    outputFilePath: string;
+    startOffsetSec: number;
+    endOffsetSec: number;
+    targetDurationSec?: number;
+    preloadedThirdPartyEmotes?: any[];
+    isCancelled?: () => boolean;
+    onProgress?: (messagesDownloaded: number, currentOffsetSec: number) => void;
+  }): Promise<{ messageCount: number; outputFilePath: string }> {
+    const {
+      vodId,
+      channelLogin,
+      streamerId,
+      vodTitle,
+      vodCreatedAt,
+      vodTotalLengthSec,
+      gameName,
+      outputFilePath,
+      startOffsetSec,
+      endOffsetSec,
+      targetDurationSec,
+      preloadedThirdPartyEmotes,
+      isCancelled,
+      onProgress,
+    } = params;
+
+    const cleanVodId = String(vodId).trim().replace(/^v/i, "");
+    const twitchIdStr = String(streamerId || "0").trim();
+    const sliceStart = Math.max(0, startOffsetSec || 0);
+    const sliceEnd =
+      endOffsetSec > sliceStart
+        ? endOffsetSec
+        : Math.max(sliceStart + 1, vodTotalLengthSec || sliceStart + 1);
+
+    let thirdPartyEmotes: any[] = preloadedThirdPartyEmotes || [];
+    if (!preloadedThirdPartyEmotes && twitchIdStr && twitchIdStr !== "0") {
+      try {
+        thirdPartyEmotes = await fetchThirdPartyEmotes(twitchIdStr);
+      } catch {
+        addLog(`[VOD Browser Chat] Non-fatal error fetching 3rd-party emotes for @${channelLogin}.`);
+      }
+    }
+
+    const sliceComments: any[] = [];
+    const processedIds = new Set<string>();
+    const vodUsedEmotes = new Map<string, string>();
+    const vodUsedBadges = new Map<string, Set<string>>();
+
+    let cursor = "";
+    let contentOffset = Math.floor(sliceStart);
+    let pageCount = 0;
+    let emptyOffsetJumps = 0;
+    let consecutiveNetworkErrors = 0;
+    let useCursor = true;
+
+    while (true) {
+      if (isCancelled?.()) {
+        throw new Error("Cancelled by user");
+      }
+
+      let chatQuery: any;
+      try {
+        if (cursor && useCursor) {
+          chatQuery = await postTwitchGql({
+            query: `query($vodId: ID!, $after: Cursor!) { video(id: $vodId) { comments(first: 100, after: $after) { edges { cursor node { id createdAt contentOffsetSeconds commenter { id login displayName } message { fragments { text emote { emoteID from } } userBadges { setID version } userColor } } } pageInfo { hasNextPage } } } }`,
+            variables: { vodId: cleanVodId, after: cursor },
+          });
+        } else {
+          chatQuery = await postTwitchGql({
+            query: `query($vodId: ID!, $offset: Int!) { video(id: $vodId) { comments(first: 100, contentOffsetSeconds: $offset) { edges { cursor node { id createdAt contentOffsetSeconds commenter { id login displayName } message { fragments { text emote { emoteID from } } userBadges { setID version } userColor } } } pageInfo { hasNextPage } } } }`,
+            variables: { vodId: cleanVodId, offset: Math.floor(contentOffset) },
+          });
+        }
+        consecutiveNetworkErrors = 0;
+      } catch (err: any) {
+        if (isCancelled?.()) {
+          throw new Error("Cancelled by user");
+        }
+        consecutiveNetworkErrors++;
+        if (consecutiveNetworkErrors >= 10 || contentOffset >= sliceEnd) {
+          addLog(
+            `[VOD Browser Chat] Stopping chat pagination after ${consecutiveNetworkErrors} network errors at offset ${contentOffset}s (${err.message}).`
+          );
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        if (cursor && useCursor) {
+          cursor = "";
+          contentOffset = Math.floor(contentOffset) + 1;
+        } else {
+          contentOffset = Math.floor(contentOffset) + 10;
+        }
+        continue;
+      }
+
+      const videoNode = chatQuery.data?.data?.video;
+      if (!videoNode || !videoNode.comments) {
+        if (chatQuery.data?.errors) {
+          const errorMsg = JSON.stringify(chatQuery.data.errors);
+          if (errorMsg.includes("failed integrity check")) {
+            if (useCursor) {
+              addLog(
+                `[VOD Browser Chat] VOD v${cleanVodId} is live or indexing; switching to offset-based chat pagination.`
+              );
+              useCursor = false;
+            }
+            cursor = "";
+            continue;
+          }
+        }
+        if (cursor && useCursor) {
+          cursor = "";
+          contentOffset = Math.floor(contentOffset) + 1;
+          continue;
+        } else if (contentOffset < sliceEnd - 10) {
+          contentOffset += 10;
+          emptyOffsetJumps++;
+          if (emptyOffsetJumps > 500) break;
+          continue;
+        } else {
+          break;
+        }
+      }
+
+      const edges = videoNode.comments.edges || [];
+      if (edges.length === 0) {
+        if (contentOffset < sliceEnd - 10) {
+          contentOffset += 10;
+          cursor = "";
+          emptyOffsetJumps++;
+          if (emptyOffsetJumps > 500) break;
+          continue;
+        } else {
+          break;
+        }
+      }
+
+      emptyOffsetJumps = 0;
+      let newMessagesCount = 0;
+      let reachedUpperBound = false;
+
+      for (const edge of edges) {
+        const node = edge.node;
+        cursor = edge.cursor;
+        contentOffset = node.contentOffsetSeconds;
+
+        if (node.contentOffsetSeconds > sliceEnd) {
+          reachedUpperBound = true;
+          break;
+        }
+        if (node.contentOffsetSeconds < sliceStart) {
+          continue;
+        }
+        if (!node.commenter || processedIds.has(node.id)) {
+          continue;
+        }
+
+        processedIds.add(node.id);
+        newMessagesCount++;
+
+        const normalizedOffset = Math.max(
+          0,
+          parseFloat((node.contentOffsetSeconds - sliceStart).toFixed(3))
+        );
+
+        const tdComment = {
+          _id: node.id,
+          created_at: node.createdAt,
+          updated_at: node.createdAt,
+          channel_id: twitchIdStr,
+          content_type: "video",
+          content_id: cleanVodId,
+          content_offset_seconds: normalizedOffset,
+          commenter: {
+            display_name: node.commenter.displayName,
+            _id: node.commenter.id,
+            name: node.commenter.login,
+            type: "user",
+            bio: null,
+            created_at: node.createdAt,
+            updated_at: node.createdAt,
+            logo: "",
+          },
+          source: "chat",
+          state: "published",
+          message: {
+            body: node.message.fragments.map((f: any) => f.text).join(""),
+            fragments: node.message.fragments.map((f: any) => ({
+              text: f.text,
+              emoticon: f.emote
+                ? {
+                    emoticon_id: f.emote.emoteID,
+                    emoticon_set_id: "",
+                  }
+                : null,
+            })),
+            is_action: false,
+            user_badges: node.message.userBadges
+              ? node.message.userBadges.map((b: any) => ({
+                  _id: b.setID,
+                  version: b.version,
+                }))
+              : [],
+            user_color: node.message.userColor || null,
+            user_notice_params: {},
+          },
+        };
+
+        extractUsedEmotesAndBadgesFromComments(
+          [tdComment],
+          undefined,
+          vodUsedEmotes,
+          vodUsedBadges
+        );
+        sliceComments.push(tdComment);
+      }
+
+      if (reachedUpperBound) {
+        break;
+      }
+
+      if (newMessagesCount === 0 && !useCursor) {
+        contentOffset = Math.floor(contentOffset) + 1;
+      }
+
+      const hasNextPage = videoNode.comments.pageInfo?.hasNextPage;
+      if (!hasNextPage) {
+        if (contentOffset < sliceEnd - 10) {
+          contentOffset = Math.floor(contentOffset) + 1;
+          cursor = "";
+        } else {
+          break;
+        }
+      }
+
+      pageCount++;
+      if (pageCount % 25 === 0) {
+        onProgress?.(sliceComments.length, contentOffset);
+      }
+      await new Promise((r) => setTimeout(r, 35));
+    }
+
+    onProgress?.(sliceComments.length, sliceEnd);
+
+    const computedDuration =
+      targetDurationSec && targetDurationSec > 0
+        ? targetDurationSec
+        : Math.max(
+            1,
+            Math.round(sliceEnd - sliceStart),
+            sliceComments.length > 0
+              ? Math.ceil(
+                  sliceComments[sliceComments.length - 1].content_offset_seconds || 1
+                )
+              : 1
+          );
+
+    const payload = normalizeTwitchDownloaderSchema(
+      {
+        comments: sliceComments,
+        events: [],
+        ...(thirdPartyEmotes.length > 0 ? { emotes: thirdPartyEmotes } : {}),
+      },
+      {
+        channelLogin,
+        streamerId: twitchIdStr,
+        streamId: cleanVodId,
+        title: vodTitle || "",
+        createdAt: vodCreatedAt || new Date().toISOString(),
+        gameName: gameName || "",
+        durationSec: computedDuration,
+        thirdPartyEmotes,
+      }
+    );
+
+    await populateEmbeddedDataForChat(
+      payload,
+      payload.streamer.name,
+      payload.streamer.id
+    );
+
+    await writeJsonAtomic(outputFilePath, payload);
+    addLog(
+      `[VOD Browser Chat] Saved ${path.basename(outputFilePath)} (${sliceComments.length.toLocaleString()} messages, duration: ${computedDuration}s).`
+    );
+
+    return {
+      messageCount: sliceComments.length,
+      outputFilePath,
+    };
+  }
+
+  /**
    * Validate and repair corrupted or concatenated chat JSON files, or seal uncompiled
    * `.comments.jsonl` journals for stopped sessions.
    * Reconstructs a valid schema for TwitchDownloaderCLI and chat rendering.
@@ -673,20 +993,26 @@ export function buildFragments(message: string, emotesTag: string) {
     if (!fs.existsSync(filePath)) return;
     try {
       const raw = await fs.promises.readFile(filePath, 'utf8');
-      const data = safeParseChatData(raw, filePath);
+      const isTempRenderFile = path.basename(filePath).startsWith('temp_render_');
+      const data = safeParseChatData(raw, isTempRenderFile ? undefined : filePath);
       if (!data) return;
+
+      const hasUnnormalizedEvents =
+        !Array.isArray(data.events) ||
+        data.events.some((evt: any) => !evt || !evt.event_type);
 
       const needsUpdate =
         !data.FileInfo ||
         !data.streamer ||
         typeof data.streamer.id !== 'number' ||
         isNaN(data.streamer.id) ||
-        !data.embeddedData;
+        !data.embeddedData ||
+        hasUnnormalizedEvents;
 
       if (needsUpdate) {
         const normalized = normalizeTwitchDownloaderSchema(data);
         await writeJsonAtomic(filePath, normalized);
-        addLog(`[Render Sanitizer] Pre-flight verified and updated ${path.basename(filePath)} (streamer.id=${normalized.streamer.id}).`);
+        addLog(`[Render Sanitizer] Pre-flight verified and updated ${path.basename(filePath)} (streamer.id=${normalized.streamer.id}, events=${normalized.events.length}).`);
       }
     } catch (err: any) {
       addLog(`[Render Sanitizer] Warning: Pre-flight sanitization check for ${path.basename(filePath)}: ${err.message}`);
@@ -704,7 +1030,9 @@ export function buildFragments(message: string, emotesTag: string) {
     if (!chatData || !Array.isArray(chatData.comments)) {
       return false;
     }
-    const realComments = chatData.comments.filter((c: any) => c && c._id !== "dummy-end-message");
+    const realComments = chatData.comments.filter(
+      (c: any) => c && c._id !== "dummy-end-message" && !isFrameZeroSeededComment(c)
+    );
     if (realComments.length === 0) {
       return false;
     }
@@ -1046,33 +1374,24 @@ export function buildFragments(message: string, emotesTag: string) {
           const chatData = parsedInputChatData || JSON.parse(await fs.promises.readFile(inputPath, 'utf8'));
 
           if (chatData && chatData.comments && Array.isArray(chatData.comments)) {
-            const filteredComments = [];
-            for (const c of chatData.comments) {
-              if (c.content_offset_seconds !== undefined) {
-                c.content_offset_seconds += syncOffset;
-              }
-              if (c.content_offset_seconds === undefined || c.content_offset_seconds >= 0) {
-                filteredComments.push(c);
-              }
-            }
-            chatData.comments = filteredComments;
+            chatData.comments = applySyncOffsetToComments(
+              chatData.comments,
+              syncOffset,
+              state.config.preStreamChatMaxMessages ?? 45
+            );
           }
-          if (chatData && Array.isArray(chatData.events)) {
-            const filteredEvents = [];
-            for (const evt of chatData.events) {
-              if (evt.content_offset_seconds !== undefined && !evt.carried_over) {
-                evt.content_offset_seconds += syncOffset;
-              }
-              if (evt.content_offset_seconds === undefined || evt.content_offset_seconds >= 0) {
-                filteredEvents.push(evt);
-              }
-            }
-            chatData.events = filteredEvents;
+          if (chatData) {
+            chatData.events = applySyncOffsetToEvents(
+              Array.isArray(chatData.events) ? chatData.events : [],
+              syncOffset
+            );
           }
           tempPath = path.join(folderPath, `temp_render_${Date.now()}_${Math.random().toString(36).substring(7)}.json`);
           await fs.promises.writeFile(tempPath, JSON.stringify(chatData), 'utf8');
           renderInputPath = tempPath;
-          addLog(`[Render] Applied ${isHevcStream ? 'HEVC (-7.5s default)' : 'H.264 (-2.5s default)'} syncOffset of ${syncOffset}s to chat data.`);
+          addLog(
+            `[Render] Applied ${isHevcStream ? 'HEVC (-7.5s default)' : 'H.264 (-2.5s default)'} syncOffset of ${syncOffset}s to chat data (${chatData?.comments?.length || 0} comments, ${chatData?.events?.length || 0} broadcast events).`
+          );
         } catch(e: any) {
           addLog(`[Render] Failed to apply sync offset: ${e.message}`);
         }
@@ -1083,7 +1402,10 @@ export function buildFragments(message: string, emotesTag: string) {
       if (enableDriftCompensation && probedVideoDuration > 3600) {
         try {
           const rawChat = await fs.promises.readFile(renderInputPath, 'utf8');
-          const chatObj = safeParseChatData(rawChat, inputPath);
+          const chatObj = safeParseChatData(
+            rawChat,
+            renderInputPath === tempPath ? undefined : inputPath
+          );
           if (chatObj && Array.isArray(chatObj.comments) && chatObj.comments.length > 0) {
             const maxCommentOffset = Math.max(...chatObj.comments.map((c: any) => c.content_offset_seconds || 0));
             const chatSpan = Math.max(chatObj.video?.length || 0, maxCommentOffset);
@@ -1096,7 +1418,7 @@ export function buildFragments(message: string, emotesTag: string) {
             if (chatSpan > 3600 && ppm >= 20 && ppm <= 1000 && deltaSec >= 1.0 && deltaSec <= 120) {
               const driftScale = probedVideoDuration / chatSpan;
               for (const c of chatObj.comments) {
-                if (c.content_offset_seconds !== undefined && c.content_offset_seconds > 0) {
+                if (c.content_offset_seconds !== undefined && c.content_offset_seconds > 0 && !isFrameZeroSeededComment(c)) {
                   c.content_offset_seconds = parseFloat((c.content_offset_seconds * driftScale).toFixed(3));
                 }
               }
@@ -1699,7 +2021,9 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
 
     const shouldAutoBackfill = isRecovery && ((currentLiveOffset - recoveredOffset) > 15);
     const awaitsUserChoice = !isRecovery && (currentLiveOffset > 120);
+    const preStreamEnabled = !isRecovery && (state.config.preStreamChatEnabled ?? true);
     let isBackfilling = shouldAutoBackfill;
+    let isSeedingPreStream = preStreamEnabled && !awaitsUserChoice && !shouldAutoBackfill;
     let liveBuffer: any[] = [];
 
     if (session) {
@@ -1725,8 +2049,53 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
       return count;
     };
 
+    const trackSnapshotAssetsOnSession = (commentsList: any[], pinnedBadges: { _id: string; version: string }[]) => {
+      const s = state.activeDownloadSessions[channelLogin];
+      if (!s) return;
+      if (!s.usedFirstPartyEmotes) s.usedFirstPartyEmotes = new Map<string, string>();
+      if (!s.usedTwitchBadges) s.usedTwitchBadges = new Map<string, Set<string>>();
+      if (commentsList.length > 0) {
+        extractUsedEmotesAndBadgesFromComments(commentsList, undefined, s.usedFirstPartyEmotes, s.usedTwitchBadges);
+      }
+      for (const b of pinnedBadges) {
+        if (b && b._id && b.version) {
+          if (!s.usedTwitchBadges.has(b._id)) {
+            s.usedTwitchBadges.set(b._id, new Set<string>());
+          }
+          s.usedTwitchBadges.get(b._id)!.add(b.version);
+        }
+      }
+    };
+
     if (awaitsUserChoice) {
       addLog(`[Chat] Stream was already live (${Math.round(currentLiveOffset / 60)}m). Buffering live chat awaiting user backfill selection...`);
+      // Best-effort pre-stream snapshot (Robotty `before=<streamCreatedAtMs>` can reach pre-stream chat even hours into a broadcast)
+      const maxMidStreamJoinSec = 6 * 3600;
+      if (preStreamEnabled && currentLiveOffset <= maxMidStreamJoinSec) {
+        fetchPreStreamSnapshot({
+          channelLogin,
+          twitchId,
+          streamId,
+          streamCreatedAtMs: currentVideoStartMs,
+          maxMessages: state.config.preStreamChatMaxMessages ?? 45,
+          lookbackMins: state.config.preStreamChatLookbackMins ?? 60,
+          dynamicLookback: state.config.preStreamChatDynamicLookback ?? true,
+          skipStartupLive: true,
+        }).then((snap) => {
+          const curS = state.activeDownloadSessions[channelLogin];
+          if (!curS || curS.isStopped) return;
+          if (snap.seededPreStreamComments.length > 0) {
+            curS.preStreamSeedComments = snap.seededPreStreamComments;
+            trackSnapshotAssetsOnSession(snap.seededPreStreamComments, snap.pinnedBadges);
+            const spanNote = snap.oldestPreStreamAgeLabel
+              ? snap.expandedBeyondLookback
+                ? ` (dynamic window back to ${snap.oldestPreStreamAgeLabel})`
+                : ` (oldest ${snap.oldestPreStreamAgeLabel})`
+              : "";
+            addLog(`[Pre-Stream Chat] Cached ${snap.preStreamMessageCount} pre-stream message(s) + Go-Live divider for @${channelLogin}${spanNote} (ready if Full VOD backfill is selected).`);
+          }
+        }).catch(() => {});
+      }
     } else if (shouldAutoBackfill) {
       addLog(`[Chat] Recovering missing gap (${recoveredOffset.toFixed(1)}s -> ${currentLiveOffset.toFixed(1)}s) chat backfill...`);
       const autoBackfillPromise = downloadVodChat(
@@ -1765,6 +2134,65 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
       if (session) {
         session.activeChatBackfillPromise = autoBackfillPromise;
       }
+    } else if (isSeedingPreStream) {
+      const preStreamPromise = fetchPreStreamSnapshot({
+        channelLogin,
+        twitchId,
+        streamId,
+        streamCreatedAtMs: currentVideoStartMs,
+        maxMessages: state.config.preStreamChatMaxMessages ?? 45,
+        lookbackMins: state.config.preStreamChatLookbackMins ?? 60,
+        dynamicLookback: state.config.preStreamChatDynamicLookback ?? true,
+        skipStartupLive: false,
+      }).then((snap) => {
+        const curS = state.activeDownloadSessions[channelLogin];
+        if (!curS || curS.isStopped) return;
+
+        const allSnapComments = [...snap.seededPreStreamComments, ...snap.startupLiveComments];
+        trackSnapshotAssetsOnSession(allSnapComments, snap.pinnedBadges);
+
+        if (allSnapComments.length > 0) {
+          appendJournalBatch(allSnapComments);
+        }
+        for (const evt of snap.initialEvents) {
+          appendBroadcastEvent(channelLogin, evt);
+        }
+
+        if (snap.preStreamMessageCount > 0 || snap.startupLiveComments.length > 0 || snap.initialEvents.length > 0) {
+          const parts: string[] = [];
+          if (snap.preStreamMessageCount > 0) {
+            const spanNote = snap.oldestPreStreamAgeLabel
+              ? snap.expandedBeyondLookback
+                ? ` [dynamic window back to ${snap.oldestPreStreamAgeLabel}]`
+                : ` [oldest ${snap.oldestPreStreamAgeLabel}]`
+              : "";
+            parts.push(`${snap.preStreamMessageCount} pre-stream message(s)${spanNote} + Go-Live divider`);
+          }
+          if (snap.startupLiveComments.length > 0) {
+            parts.push(`${snap.startupLiveComments.length} startup-gap message(s)`);
+          }
+          if (snap.initialEvents.length > 0) {
+            parts.push(`${snap.initialEvents.length} initial overlay/moderation event(s)`);
+          }
+          addLog(`[Pre-Stream Chat] Seeded Frame 0:00 for @${channelLogin} via ${snap.source}: ${parts.join(", ")}.`);
+          emitSessionsDelta();
+        }
+      }).catch((err: any) => {
+        addLog(`[Pre-Stream Chat] Non-fatal snapshot notice for @${channelLogin}: ${err.message}`);
+      }).finally(() => {
+        if (liveBuffer.length > 0) {
+          appendJournalBatch(liveBuffer);
+          liveBuffer.length = 0;
+        }
+        isSeedingPreStream = false;
+        if (state.activeDownloadSessions[channelLogin]?.activeChatBackfillPromise === preStreamPromise) {
+          state.activeDownloadSessions[channelLogin].activeChatBackfillPromise = null;
+        }
+      });
+
+      if (session) {
+        session.activeChatBackfillPromise = preStreamPromise;
+      }
     }
 
     const enqueueComment = (tdComment: any) => {
@@ -1784,7 +2212,7 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
         );
       }
 
-      if (isBackfilling || state.activeDownloadSessions[channelLogin]?.isAwaitingBackfillChoice) {
+      if (isSeedingPreStream || isBackfilling || state.activeDownloadSessions[channelLogin]?.isAwaitingBackfillChoice) {
         liveBuffer.push(tdComment);
       } else if (state.activeDownloadSessions[channelLogin]) {
         const curSession = state.activeDownloadSessions[channelLogin];
@@ -1812,7 +2240,7 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
     const computeOffsetSec = (eventTsMs: number): number => {
       const curSession = state.activeDownloadSessions[channelLogin];
       const startMs = (curSession && curSession.videoStartTimeMs) ? curSession.videoStartTimeMs : startTimestamp;
-      return Math.max(0, parseFloat(((eventTsMs - startMs) / 1000.0).toFixed(3)));
+      return Math.max(0.02, parseFloat(((eventTsMs - startMs) / 1000.0).toFixed(3)));
     };
 
       const gifterSenderCountCache = new Map<string, number>();
@@ -2455,6 +2883,16 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
         if (!session.usedTwitchBadges) session.usedTwitchBadges = new Map<string, Set<string>>();
         extractUsedEmotesAndBadgesFromComments(result.backfillComments, undefined, session.usedFirstPartyEmotes, session.usedTwitchBadges);
 
+        const includeCachedPreStream =
+          mode === 'full' &&
+          offsetToStart === 0 &&
+          Array.isArray(session.preStreamSeedComments) &&
+          session.preStreamSeedComments.length > 0;
+
+        if (includeCachedPreStream) {
+          writeJournalLines(session.preStreamSeedComments!);
+        }
+
         const gapCount = writeJournalLines(result.backfillComments);
         addLog(`[Chat] Backfill appended ${gapCount} messages from VOD.`);
 
@@ -2470,10 +2908,16 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
           const vodOutChatPath = path.join(session.folderPath, vodJsonOutputName);
 
           const standaloneComments: any[] = [];
+          if (includeCachedPreStream) {
+            for (const preC of session.preStreamSeedComments!) {
+              standaloneComments.push(JSON.parse(JSON.stringify(preC)));
+            }
+          }
           for (const c of result.backfillComments) {
             const streamTime = c.content_offset_seconds || 0;
             const newC = JSON.parse(JSON.stringify(c));
-            newC.content_offset_seconds = Math.max(0, streamTime - offsetToStart);
+            const rel = Math.max(0, streamTime - offsetToStart);
+            newC.content_offset_seconds = includeCachedPreStream ? Math.max(0.02, rel) : rel;
             standaloneComments.push(newC);
           }
 

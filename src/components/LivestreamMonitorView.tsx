@@ -18,7 +18,6 @@ import {
   Trash2,
   Tv,
   Users,
-  Wrench,
 } from "lucide-react";
 import type { ActiveTask, CaptureMode, Config, Status } from "../types";
 import {
@@ -38,7 +37,6 @@ interface LivestreamMonitorViewProps {
   isManualSplicing: Record<string, boolean>;
   pendingTaskActions: Record<string, string>;
   isDismissingCompleted: boolean;
-  onOpenRecoverFolderModal: () => void;
   onOpenManualRenderModal: () => void;
   onOpenFolder: (folderPath?: string) => void;
   onAssignOrRenameChannel: (slotIndex: number, rawName: string) => Promise<void>;
@@ -64,7 +62,6 @@ export const LivestreamMonitorView: React.FC<LivestreamMonitorViewProps> = ({
   isManualSplicing,
   pendingTaskActions,
   isDismissingCompleted,
-  onOpenRecoverFolderModal,
   onOpenManualRenderModal,
   onOpenFolder,
   onAssignOrRenameChannel,
@@ -153,15 +150,6 @@ export const LivestreamMonitorView: React.FC<LivestreamMonitorViewProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onOpenRecoverFolderModal}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white/5 hover:bg-white/10 text-gray-200 border border-white/10 hover:border-purple-500/30 transition-all cursor-pointer"
-            title="Stitch uncompiled raw .ts segments in an existing recording folder"
-          >
-            <Wrench className="w-3.5 h-3.5 text-purple-400" />
-            <span>Recover Folder Video</span>
-          </button>
           <button
             type="button"
             onClick={onOpenManualRenderModal}

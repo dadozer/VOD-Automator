@@ -411,6 +411,215 @@ export async function fetchRecentVods(channelLogin: string, count = 5) {
   );
 }
 
+const TWITCH_PUBLIC_PAGINATION_CLIENT_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp";
+
+function buildChannelVodCatalogQuery(includeMoments: boolean): string {
+  const momentsSelection = includeMoments
+    ? `
+                  moments(momentRequestType: VIDEO_CHAPTER_MARKERS) {
+                    edges {
+                      node {
+                        id
+                        description
+                        positionMilliseconds
+                        durationMilliseconds
+                        details {
+                          ... on GameChangeMomentDetails {
+                            game {
+                              displayName
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }`
+    : "";
+
+  return `query($login: String!, $limit: Int!, $type: BroadcastType, $after: Cursor) {
+          user(login: $login) {
+            id
+            login
+            displayName
+            stream {
+              id
+              type
+            }
+            videos(first: $limit, type: $type, sort: TIME, after: $after) {
+              pageInfo {
+                hasNextPage
+              }
+              edges {
+                cursor
+                node {
+                  id
+                  title
+                  createdAt
+                  lengthSeconds
+                  viewCount
+                  broadcastType
+                  status
+                  resourceRestriction {
+                    type
+                  }
+                  previewThumbnailURL(width: 480, height: 270)
+                  broadcast {
+                    id
+                  }
+                  game {
+                    name
+                  }${momentsSelection}
+                }
+              }
+            }
+          }
+        }`;
+}
+
+function hasVideosSubtreeError(res: any): boolean {
+  const userNode = res?.data?.data?.user;
+  if (!userNode) return false;
+  if (userNode.videos !== null && userNode.videos !== undefined) return false;
+  const errors: any[] = Array.isArray(res?.data?.errors) ? res.data.errors : [];
+  return errors.some(
+    (err) =>
+      err?.extensions?.code === "IntegrityCheckFailed" ||
+      (Array.isArray(err?.path) && err.path[0] === "user" && err.path[1] === "videos")
+  );
+}
+
+/**
+ * Query paginated VOD catalog (ARCHIVE, HIGHLIGHT, or UPLOAD) with inline chapter markers for VOD Browser.
+ * Note: Twitch's web Client-ID enforces Client-Integrity on cursor-paginated `user.videos(after: $after)` calls
+ * (`IntegrityCheckFailed`). We therefore route paginated requests (and any integrity-rejected page-1 calls)
+ * through Twitch's public mobile Client-ID with transient service-error retry and lightweight fallback.
+ */
+export async function fetchChannelVodCatalog(params: {
+  channelLogin: string;
+  archiveType?: "ARCHIVE" | "HIGHLIGHT" | "UPLOAD";
+  limit?: number;
+  after?: string;
+}) {
+  const { channelLogin, archiveType = "ARCHIVE", limit = 12, after } = params;
+  const safeLimit = Math.max(1, Math.min(30, limit));
+  const variables = {
+    login: channelLogin,
+    limit: safeLimit,
+    type: archiveType,
+    ...(after ? { after } : {}),
+  };
+
+  const runPublicClientQuery = async (includeMoments: boolean) =>
+    requestWithBackoff(
+      () =>
+        twitchAxios.post(
+          "https://gql.twitch.tv/gql",
+          {
+            query: buildChannelVodCatalogQuery(includeMoments),
+            variables,
+          },
+          {
+            headers: {
+              "Client-ID": TWITCH_PUBLIC_PAGINATION_CLIENT_ID,
+            },
+            timeout: 12000,
+          }
+        ),
+      { description: `Fetch VOD catalog (${archiveType}) for @${channelLogin}` }
+    );
+
+  // Page 1 without cursor: try standard GQL headers first (preserves user OAuth context when available)
+  if (!after) {
+    const primaryRes = await requestWithBackoff(
+      () =>
+        postTwitchGql({
+          query: buildChannelVodCatalogQuery(true),
+          variables,
+        }),
+      { description: `Fetch VOD catalog (${archiveType}) for @${channelLogin}` }
+    );
+    if (!hasVideosSubtreeError(primaryRes)) {
+      return primaryRes;
+    }
+  }
+
+  // Paginated requests (`after` cursor) or integrity-fallback: use public pagination Client-ID
+  // with brief retries on transient Twitch GQL `user.videos` service errors.
+  let lastRes: any = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const includeMoments = attempt < 2;
+    lastRes = await runPublicClientQuery(includeMoments);
+    if (!hasVideosSubtreeError(lastRes)) {
+      return lastRes;
+    }
+    if (attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+    }
+  }
+
+  return lastRes;
+}
+
+/**
+ * Fetch metadata, owner details, and chapter moments for a single Twitch VOD ID.
+ */
+export async function fetchSingleVodById(vodId: string) {
+  const cleanId = String(vodId).trim().replace(/^v/i, "");
+  return requestWithBackoff(
+    () =>
+      postTwitchGql({
+        query: `query($id: ID!) {
+          video(id: $id) {
+            id
+            title
+            createdAt
+            lengthSeconds
+            viewCount
+            broadcastType
+            status
+            resourceRestriction {
+              type
+            }
+            previewThumbnailURL(width: 480, height: 270)
+            broadcast {
+              id
+            }
+            game {
+              name
+            }
+            owner {
+              id
+              login
+              displayName
+              stream {
+                id
+                type
+              }
+            }
+            moments(momentRequestType: VIDEO_CHAPTER_MARKERS) {
+              edges {
+                node {
+                  id
+                  description
+                  positionMilliseconds
+                  durationMilliseconds
+                  details {
+                    ... on GameChangeMomentDetails {
+                      game {
+                        displayName
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        variables: { id: cleanId },
+      }),
+    { description: `Fetch VOD details for v${cleanId}` }
+  );
+}
+
 /**
  * Fetch VOD game change moments / chapters using Twitch GQL.
  */

@@ -11,6 +11,11 @@ import {
   getSignedElapsedDurationBetweenChunks,
   readSessionManifestSync,
 } from "./sessionManifest";
+import {
+  isPreStreamComment,
+  isFrameZeroSeededComment,
+  isGoLiveMarkerComment,
+} from "./preStreamChat";
 import type { ChatBroadcastEvent } from "../types";
 
 export function getEventsSidecarPath(chatFilePath: string): string {
@@ -36,6 +41,64 @@ export function hasChatSource(chatFilePath?: string): boolean {
   if (fs.existsSync(chatFilePath)) return true;
   const journalPath = getCommentsJournalPath(chatFilePath);
   return fs.existsSync(journalPath);
+}
+
+const eventWriteChains = new Map<string, Promise<void>>();
+
+export function enqueueBroadcastEventWrite(
+  sidecarPath: string,
+  event: ChatBroadcastEvent
+): Promise<void> {
+  if (!sidecarPath) return Promise.resolve();
+  const key = path.resolve(sidecarPath);
+  const prev = eventWriteChains.get(key) || Promise.resolve();
+  const line = JSON.stringify(normalizeEventSchema(event)) + "\n";
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      await fs.promises.appendFile(sidecarPath, line, "utf8");
+    })
+    .catch(() => {});
+
+  const tracked = next.finally(() => {
+    if (eventWriteChains.get(key) === tracked) {
+      eventWriteChains.delete(key);
+    }
+  });
+  eventWriteChains.set(key, tracked);
+  return tracked;
+}
+
+export async function flushBroadcastEventWrites(
+  chatOrEventsPath?: string
+): Promise<void> {
+  if (!chatOrEventsPath) return;
+  const sidecarPath = chatOrEventsPath.endsWith(".events.jsonl")
+    ? chatOrEventsPath
+    : getEventsSidecarPath(chatOrEventsPath);
+  const key = path.resolve(sidecarPath);
+  const pending = eventWriteChains.get(key);
+  if (pending) {
+    await pending.catch(() => {});
+  }
+}
+
+export function normalizeEventSchema(evt: any, fallbackIdx = 0): ChatBroadcastEvent {
+  const resolvedType = evt?.event_type || evt?.type || "unknown";
+  const normalized: any = {
+    ...evt,
+    _id:
+      evt?._id ||
+      `evt-${resolvedType}-${Math.round((Number(evt?.content_offset_seconds) || 0) * 1000)}-${fallbackIdx}`,
+    event_type: resolvedType,
+    type: evt?.type || resolvedType,
+  };
+  if (!normalized.source) {
+    normalized.source = ["clearchat", "clearmsg", "roomstate"].includes(resolvedType)
+      ? "irc"
+      : "pubsub";
+  }
+  return normalized as ChatBroadcastEvent;
 }
 
 export async function writeJsonAtomic(filePath: string, payload: any): Promise<void> {
@@ -144,6 +207,10 @@ export function normalizeTwitchDownloaderSchema(
   }
   if (!Array.isArray(out.events)) {
     out.events = [];
+  } else {
+    out.events = out.events
+      .filter(Boolean)
+      .map((evt: any, idx: number) => normalizeEventSchema(evt, idx));
   }
 
   const fallbackThirdParty =
@@ -183,8 +250,11 @@ export function readBroadcastEventsForChatFile(
   const seenIds = new Set<string>();
 
   if (parsedChatObj && Array.isArray(parsedChatObj.events)) {
-    for (const evt of parsedChatObj.events) {
-      if (evt && evt._id && !seenIds.has(evt._id)) {
+    for (let idx = 0; idx < parsedChatObj.events.length; idx++) {
+      const rawEvt = parsedChatObj.events[idx];
+      if (!rawEvt) continue;
+      const evt = normalizeEventSchema(rawEvt, idx);
+      if (evt._id && !seenIds.has(evt._id)) {
         seenIds.add(evt._id);
         events.push(evt);
       }
@@ -196,12 +266,14 @@ export function readBroadcastEventsForChatFile(
     if (fs.existsSync(sidecarPath)) {
       try {
         const rawLines = fs.readFileSync(sidecarPath, "utf8").split(/\r?\n/);
-        for (const line of rawLines) {
-          const trimmed = line.trim();
+        for (let idx = 0; idx < rawLines.length; idx++) {
+          const trimmed = rawLines[idx].trim();
           if (!trimmed) continue;
           try {
-            const evt = JSON.parse(trimmed);
-            if (evt && evt._id && !seenIds.has(evt._id)) {
+            const rawEvt = JSON.parse(trimmed);
+            if (!rawEvt) continue;
+            const evt = normalizeEventSchema(rawEvt, idx);
+            if (evt._id && !seenIds.has(evt._id)) {
               seenIds.add(evt._id);
               events.push(evt);
             }
@@ -248,6 +320,7 @@ export function sliceAndCarryOverBroadcastEvents(
   const activePollsBeforeStart = new Map<string, ChatBroadcastEvent>();
   const activePinsBeforeStart = new Map<string, ChatBroadcastEvent>();
   let activeHypeTrainBeforeStart: ChatBroadcastEvent | null = null;
+  let activeRoomstateBeforeStart: ChatBroadcastEvent | null = null;
   const sliced: ChatBroadcastEvent[] = [];
 
   for (const evt of events) {
@@ -316,10 +389,19 @@ export function sliceAndCarryOverBroadcastEvents(
         } else {
           activeHypeTrainBeforeStart = evt;
         }
+      } else if (evtType === "roomstate" && evt.data) {
+        if (!activeRoomstateBeforeStart) {
+          activeRoomstateBeforeStart = JSON.parse(JSON.stringify(evt));
+        } else {
+          for (const [k, v] of Object.entries(evt.data)) {
+            if (v !== null && v !== undefined) {
+              activeRoomstateBeforeStart.data[k] = v;
+            }
+          }
+        }
       }
     } else if (streamTime >= videoStartOffset && streamTime <= videoEndOffset) {
-      const cloned: ChatBroadcastEvent = JSON.parse(JSON.stringify(evt));
-      if (!cloned.type) cloned.type = cloned.event_type;
+      const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(evt)));
       cloned.content_offset_seconds = parseFloat(
         Math.max(0, streamTime - videoStartOffset).toFixed(3)
       );
@@ -328,40 +410,306 @@ export function sliceAndCarryOverBroadcastEvents(
   }
 
   const carriedOver: ChatBroadcastEvent[] = [];
+  if (activeRoomstateBeforeStart?.data) {
+    const rd = activeRoomstateBeforeStart.data;
+    const hasActiveRestriction =
+      rd.emote_only === true ||
+      rd.subs_only === true ||
+      (typeof rd.slow_seconds === "number" && rd.slow_seconds > 0) ||
+      (typeof rd.followers_only_minutes === "number" && rd.followers_only_minutes >= 0) ||
+      rd.r9k === true;
+    if (hasActiveRestriction) {
+      const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(activeRoomstateBeforeStart)));
+      cloned._id = `${cloned._id}_carryover_${Math.round(videoStartOffset)}`;
+      cloned.content_offset_seconds = 0;
+      cloned.carried_over = true;
+      carriedOver.push(cloned);
+    }
+  }
   for (const [, predEvt] of activePredictionsBeforeStart) {
-    const cloned: ChatBroadcastEvent = JSON.parse(JSON.stringify(predEvt));
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(predEvt)));
     cloned._id = `${cloned._id}_carryover_${Math.round(videoStartOffset)}`;
-    if (!cloned.type) cloned.type = cloned.event_type;
     cloned.content_offset_seconds = 0;
     cloned.carried_over = true;
     carriedOver.push(cloned);
   }
   for (const [, pollEvt] of activePollsBeforeStart) {
-    const cloned: ChatBroadcastEvent = JSON.parse(JSON.stringify(pollEvt));
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(pollEvt)));
     cloned._id = `${cloned._id}_carryover_${Math.round(videoStartOffset)}`;
-    if (!cloned.type) cloned.type = cloned.event_type;
     cloned.content_offset_seconds = 0;
     cloned.carried_over = true;
     carriedOver.push(cloned);
   }
   for (const [, pinEvt] of activePinsBeforeStart) {
-    const cloned: ChatBroadcastEvent = JSON.parse(JSON.stringify(pinEvt));
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(pinEvt)));
     cloned._id = `${cloned._id}_carryover_${Math.round(videoStartOffset)}`;
-    if (!cloned.type) cloned.type = cloned.event_type;
     cloned.content_offset_seconds = 0;
     cloned.carried_over = true;
     carriedOver.push(cloned);
   }
   if (activeHypeTrainBeforeStart) {
-    const cloned: ChatBroadcastEvent = JSON.parse(JSON.stringify(activeHypeTrainBeforeStart));
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(activeHypeTrainBeforeStart)));
     cloned._id = `${cloned._id}_carryover_${Math.round(videoStartOffset)}`;
-    if (!cloned.type) cloned.type = cloned.event_type;
     cloned.content_offset_seconds = 0;
     cloned.carried_over = true;
     carriedOver.push(cloned);
   }
 
   return [...carriedOver, ...sliced];
+}
+
+/**
+ * Applies render-time `syncOffset` (e.g. -7.5s HEVC / -2.5s H.264) to broadcast events
+ * while carrying over any active stateful overlays or roomstate deltas shifted prior to 0.0s,
+ * preventing creation events in the opening seconds of a video from being silently dropped.
+ */
+export function applySyncOffsetToEvents(
+  events: ChatBroadcastEvent[],
+  syncOffset: number
+): ChatBroadcastEvent[] {
+  if (!Array.isArray(events) || events.length === 0) return [];
+  if (syncOffset === 0) {
+    return events.filter(Boolean).map((e, i) => normalizeEventSchema(e, i));
+  }
+
+  const activePredictionsBeforeZero = new Map<string, ChatBroadcastEvent>();
+  const activePollsBeforeZero = new Map<string, ChatBroadcastEvent>();
+  const activePinsBeforeZero = new Map<string, ChatBroadcastEvent>();
+  let activeHypeTrainBeforeZero: ChatBroadcastEvent | null = null;
+  let earlyRoomstate: ChatBroadcastEvent | null = null;
+  const shifted: ChatBroadcastEvent[] = [];
+
+  for (let i = 0; i < events.length; i++) {
+    const rawEvt = events[i];
+    if (!rawEvt) continue;
+    const evt = normalizeEventSchema(rawEvt, i);
+    const evtType = evt.event_type;
+    const rawOffset = typeof evt.content_offset_seconds === "number" ? evt.content_offset_seconds : 0;
+    const targetTime = evt.carried_over
+      ? syncOffset < 0
+        ? -0.001
+        : 0
+      : rawOffset + syncOffset;
+
+    if (targetTime < 0) {
+      if (evtType === "prediction" && evt.data?.prediction_id) {
+        const pid = String(evt.data.prediction_id);
+        const st = String(evt.data.status || "").toUpperCase();
+        if (st === "RESOLVED" || st === "CANCELED" || st === "CANCELLED") {
+          activePredictionsBeforeZero.delete(pid);
+        } else {
+          activePredictionsBeforeZero.set(pid, evt);
+        }
+      } else if (evtType === "poll" && evt.data?.poll_id) {
+        const pollId = String(evt.data.poll_id);
+        const st = String(evt.data.status || "").toUpperCase();
+        if (st === "COMPLETED" || st === "ARCHIVED" || st === "TERMINATED") {
+          activePollsBeforeZero.delete(pollId);
+        } else {
+          activePollsBeforeZero.set(pollId, evt);
+        }
+      } else if (evtType === "pinned_chat" && evt.data?.pin_id) {
+        const pinId = String(evt.data.pin_id);
+        if (evt.category === "unpin_message" || evt.data?.action === "unpin-message") {
+          activePinsBeforeZero.delete(pinId);
+        } else {
+          const prevPin = activePinsBeforeZero.get(pinId);
+          if (prevPin) {
+            const mergedPin: ChatBroadcastEvent = JSON.parse(JSON.stringify(prevPin));
+            mergedPin.data = { ...mergedPin.data, ...evt.data };
+            activePinsBeforeZero.set(pinId, mergedPin);
+          } else {
+            activePinsBeforeZero.set(pinId, evt);
+          }
+        }
+      } else if (evtType === "hype_train") {
+        if (
+          evt.category === "hype_train_end" ||
+          evt.data?.pubsub_type === "hype-train-end" ||
+          evt.data?.ended_at
+        ) {
+          activeHypeTrainBeforeZero = null;
+        } else if (activeHypeTrainBeforeZero) {
+          const mergedTrain: ChatBroadcastEvent = JSON.parse(
+            JSON.stringify(activeHypeTrainBeforeZero)
+          );
+          mergedTrain.data = { ...mergedTrain.data, ...evt.data };
+          activeHypeTrainBeforeZero = mergedTrain;
+        } else {
+          activeHypeTrainBeforeZero = evt;
+        }
+      } else if (evtType === "roomstate" && evt.data) {
+        if (!earlyRoomstate) {
+          earlyRoomstate = JSON.parse(JSON.stringify(evt));
+        } else {
+          for (const [k, v] of Object.entries(evt.data)) {
+            if (v !== null && v !== undefined) {
+              earlyRoomstate.data[k] = v;
+            }
+          }
+        }
+      }
+    } else {
+      const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(evt)), i);
+      cloned.content_offset_seconds = parseFloat(Math.max(0, targetTime).toFixed(3));
+      shifted.push(cloned);
+    }
+  }
+
+  const carriedAtZero: ChatBroadcastEvent[] = [];
+  if (earlyRoomstate) {
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(earlyRoomstate)));
+    cloned.content_offset_seconds = 0;
+    cloned.carried_over = true;
+    carriedAtZero.push(cloned);
+  }
+  for (const [, predEvt] of activePredictionsBeforeZero) {
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(predEvt)));
+    cloned.content_offset_seconds = 0;
+    cloned.carried_over = true;
+    carriedAtZero.push(cloned);
+  }
+  for (const [, pollEvt] of activePollsBeforeZero) {
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(pollEvt)));
+    cloned.content_offset_seconds = 0;
+    cloned.carried_over = true;
+    carriedAtZero.push(cloned);
+  }
+  for (const [, pinEvt] of activePinsBeforeZero) {
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(pinEvt)));
+    cloned.content_offset_seconds = 0;
+    cloned.carried_over = true;
+    carriedAtZero.push(cloned);
+  }
+  if (activeHypeTrainBeforeZero) {
+    const cloned = normalizeEventSchema(JSON.parse(JSON.stringify(activeHypeTrainBeforeZero)));
+    cloned.content_offset_seconds = 0;
+    cloned.carried_over = true;
+    carriedAtZero.push(cloned);
+  }
+
+  return [...carriedAtZero, ...shifted];
+}
+
+/**
+ * Applies render-time `syncOffset` (e.g. -7.5s HEVC / -2.5s H.264) to `comments[]`.
+ * - When a slice contains Frame-0 pre-stream seeded messages (`is_pre_stream`), keeps them on
+ *   Frame 0 (`0.0001s..`), keeps the `LIVE — Stream went live —` divider immediately after them,
+ *   and clamps any early live broadcast comments (`0 <= rawOffset < |syncOffset|`) onto Frame 0
+ *   below the Go-Live divider rather than dropping them, trimming oldest pre-stream messages if
+ *   needed to respect `maxSeedMessages`.
+ * - For non-seeded slices (e.g. Game 2+, custom clips, VOD backfills), shifts offsets and filters `< 0`.
+ */
+export function applySyncOffsetToComments(
+  comments: any[],
+  syncOffset: number,
+  maxSeedMessages = 45
+): any[] {
+  if (!Array.isArray(comments) || comments.length === 0) return [];
+  if (syncOffset === 0) return comments;
+
+  const hasPreStreamSeed = comments.some((c) => isFrameZeroSeededComment(c));
+  if (!hasPreStreamSeed || syncOffset > 0) {
+    const out: any[] = [];
+    for (const rawC of comments) {
+      if (!rawC) continue;
+      const c = { ...rawC };
+      if (typeof c.content_offset_seconds === "number") {
+        if (isFrameZeroSeededComment(c)) {
+          // Keep Frame-0 seed pinned to Frame 0 even if syncOffset > 0
+          c.content_offset_seconds = parseFloat(
+            Math.max(0.0001, c.content_offset_seconds).toFixed(4)
+          );
+        } else {
+          c.content_offset_seconds = parseFloat(
+            (c.content_offset_seconds + syncOffset).toFixed(3)
+          );
+        }
+      }
+      if (c.content_offset_seconds === undefined || c.content_offset_seconds >= 0) {
+        out.push(c);
+      }
+    }
+    return out;
+  }
+
+  // Negative syncOffset with Frame-0 pre-stream seed present:
+  const cap = Math.max(5, Math.min(150, maxSeedMessages || 45));
+  const preStreamUsers: any[] = [];
+  let goLiveMarker: any | null = null;
+  const earlyLiveClamped: any[] = [];
+  const postZeroLive: any[] = [];
+
+  for (const rawC of comments) {
+    if (!rawC) continue;
+    if (rawC._id === "dummy-end-message") {
+      const dummyClone = { ...rawC };
+      if (typeof dummyClone.content_offset_seconds === "number") {
+        dummyClone.content_offset_seconds = Math.max(
+          0.02,
+          parseFloat((dummyClone.content_offset_seconds + syncOffset).toFixed(3))
+        );
+      }
+      postZeroLive.push(dummyClone);
+      continue;
+    }
+
+    if (isGoLiveMarkerComment(rawC)) {
+      goLiveMarker = JSON.parse(JSON.stringify(rawC));
+      continue;
+    }
+
+    if (isPreStreamComment(rawC)) {
+      preStreamUsers.push(JSON.parse(JSON.stringify(rawC)));
+      continue;
+    }
+
+    if (rawC.event_data?.is_frame_zero_seed === true) {
+      earlyLiveClamped.push(JSON.parse(JSON.stringify(rawC)));
+      continue;
+    }
+
+    const rawOff =
+      typeof rawC.content_offset_seconds === "number" ? rawC.content_offset_seconds : 0;
+    const shiftedOff = rawOff + syncOffset;
+    const cloned = JSON.parse(JSON.stringify(rawC));
+    if (shiftedOff < 0.02) {
+      // Happened in the first |syncOffset| seconds after go-live -> clamp onto Frame 0 below Go-Live divider
+      earlyLiveClamped.push(cloned);
+    } else {
+      cloned.content_offset_seconds = parseFloat(shiftedOff.toFixed(3));
+      postZeroLive.push(cloned);
+    }
+  }
+
+  const keptEarlyLive =
+    earlyLiveClamped.length > cap
+      ? earlyLiveClamped.slice(earlyLiveClamped.length - cap)
+      : earlyLiveClamped;
+
+  let remainingPreBudget = Math.max(0, cap - keptEarlyLive.length);
+  // If pre-stream messages existed and early live filled the cap, retain at least 1 pre-stream message above the marker if within 150
+  if (remainingPreBudget === 0 && preStreamUsers.length > 0 && cap < 150) {
+    remainingPreBudget = 1;
+  }
+  const keptPreStream =
+    preStreamUsers.length > remainingPreBudget
+      ? preStreamUsers.slice(preStreamUsers.length - remainingPreBudget)
+      : preStreamUsers;
+
+  const frameZeroItems: any[] = [...keptPreStream];
+  if (goLiveMarker && (keptPreStream.length > 0 || preStreamUsers.length > 0)) {
+    frameZeroItems.push(goLiveMarker);
+  }
+  frameZeroItems.push(...keptEarlyLive);
+
+  for (let idx = 0; idx < frameZeroItems.length; idx++) {
+    frameZeroItems[idx].content_offset_seconds = parseFloat(
+      ((idx + 1) * 0.0001).toFixed(4)
+    );
+  }
+
+  return [...frameZeroItems, ...postZeroLive];
 }
 
 /**
@@ -658,6 +1006,8 @@ export async function loadUnifiedChatDataset(
 ): Promise<any | null> {
   if (!chatFilePath) return null;
 
+  await flushBroadcastEventWrites(chatFilePath);
+
   const folderPath = path.dirname(chatFilePath);
   const journalPath = getCommentsJournalPath(chatFilePath);
   const hasJournal = fs.existsSync(journalPath);
@@ -668,6 +1018,7 @@ export async function loadUnifiedChatDataset(
   }
 
   let baseData: any = null;
+  let legacyEvents: any[] = [];
   const mergedComments: any[] = [];
   const seenCommentIds = new Set<string>();
 
@@ -677,18 +1028,22 @@ export async function loadUnifiedChatDataset(
     baseData = JSON.parse(JSON.stringify(savedHeader));
   }
 
-  // 2. If a `.json` file also exists (legacy session or already-sealed master file), merge its comments & header
+  // 2. If a `.json` file also exists (legacy session or already-sealed master file), merge its comments, events & header
   if (hasLegacyJson) {
     try {
       const rawJson = await fs.promises.readFile(chatFilePath, "utf8");
       const parsedLegacy = safeParseChatData(rawJson, chatFilePath);
       if (parsedLegacy) {
+        if (Array.isArray(parsedLegacy.events) && parsedLegacy.events.length > 0) {
+          legacyEvents = parsedLegacy.events;
+        }
         if (!baseData) {
           baseData = {
             FileInfo: parsedLegacy.FileInfo,
             schemaVersion: parsedLegacy.schemaVersion || "2.0-extended",
             streamer: parsedLegacy.streamer,
             video: parsedLegacy.video,
+            events: Array.isArray(parsedLegacy.events) ? parsedLegacy.events : [],
             embeddedData: parsedLegacy.embeddedData,
             emotes: parsedLegacy.emotes,
           };
@@ -721,7 +1076,13 @@ export async function loadUnifiedChatDataset(
   mergedComments.sort((a, b) => (a.content_offset_seconds || 0) - (b.content_offset_seconds || 0));
 
   const manifest = readSessionManifestSync(folderPath);
-  const events = readBroadcastEventsForChatFile(chatFilePath, baseData);
+  const combinedSourceEvents = [
+    ...(Array.isArray(baseData?.events) ? baseData.events : []),
+    ...legacyEvents,
+  ];
+  const events = readBroadcastEventsForChatFile(chatFilePath, {
+    events: combinedSourceEvents,
+  });
 
   const normalized = normalizeTwitchDownloaderSchema(baseData || {}, {
     channelLogin: session?.channel || manifest?.channelLogin || baseData?.streamer?.name,
@@ -753,6 +1114,8 @@ export interface CompileChatSliceParams {
   baseSeq?: number;
   avgChunkDur?: number;
   expandEndToMaxComment?: boolean;
+  includePreStreamSeed?: boolean;
+  maxPreStreamMessages?: number;
 }
 
 export interface CompileChatSliceResult {
@@ -804,23 +1167,120 @@ export async function compileChatSlice(
     missingDurationSec: g.missingDurationSec,
   }));
 
+  const datasetHasPreStream = dataset.comments.some((c: any) => isPreStreamComment(c));
+  const carryPreStreamAcrossJoinOffset =
+    datasetHasPreStream &&
+    (params.startOffsetSec === 0 ||
+      (params.includePreStreamSeed === true &&
+        params.startOffsetSec > 0 &&
+        params.startOffsetSec <= 120));
+
   const filteredComments: any[] = [];
-  for (const c of dataset.comments) {
-    if (!c || c._id === "dummy-end-message") continue;
-    let streamTime = Number(c.content_offset_seconds) || 0;
-    if (resolvedGaps.length > 0) {
-      for (const gap of resolvedGaps) {
-        if (streamTime > gap.gapOffsetSec) {
-          streamTime -= gap.missingDurationSec;
+  if (carryPreStreamAcrossJoinOffset && params.startOffsetSec > 0) {
+    // Initial game started recording within <= 120s of go-live (`initialJoinOffsetSec > 0`):
+    // Preserve Frame-0 pre-stream chat + Go-Live divider + [0, startOffsetSec) startup messages on Frame 0:00
+    const maxSeed = Math.max(5, Math.min(150, params.maxPreStreamMessages ?? 45));
+    const preUsers: any[] = [];
+    let marker: any | null = null;
+    const preJoinStartupLive: any[] = [];
+    const inSliceLive: any[] = [];
+
+    for (const c of dataset.comments) {
+      if (!c || c._id === "dummy-end-message") continue;
+      if (isGoLiveMarkerComment(c)) {
+        marker = JSON.parse(JSON.stringify(c));
+        continue;
+      }
+      if (isPreStreamComment(c)) {
+        preUsers.push(JSON.parse(JSON.stringify(c)));
+        continue;
+      }
+
+      let streamTime = Number(c.content_offset_seconds) || 0;
+      if (resolvedGaps.length > 0) {
+        for (const gap of resolvedGaps) {
+          if (streamTime > gap.gapOffsetSec) {
+            streamTime -= gap.missingDurationSec;
+          }
         }
       }
+
+      if (streamTime < params.startOffsetSec) {
+        const clonedEarly = JSON.parse(JSON.stringify(c));
+        if (!clonedEarly.event_data || typeof clonedEarly.event_data !== "object") {
+          clonedEarly.event_data = {};
+        }
+        clonedEarly.event_data.is_frame_zero_seed = true;
+        preJoinStartupLive.push(clonedEarly);
+      } else if (streamTime <= effectiveEndOffsetSec) {
+        const cloned = JSON.parse(JSON.stringify(c));
+        cloned.content_offset_seconds = Math.max(
+          0.02,
+          parseFloat((streamTime - params.startOffsetSec).toFixed(3))
+        );
+        inSliceLive.push(cloned);
+      }
     }
-    if (streamTime >= params.startOffsetSec && streamTime <= effectiveEndOffsetSec) {
-      const cloned = JSON.parse(JSON.stringify(c));
-      cloned.content_offset_seconds = parseFloat(
-        Math.max(0, streamTime - params.startOffsetSec).toFixed(3)
+
+    const keptStartup =
+      preJoinStartupLive.length > maxSeed
+        ? preJoinStartupLive.slice(preJoinStartupLive.length - maxSeed)
+        : preJoinStartupLive;
+    let preBudget = Math.max(0, maxSeed - keptStartup.length);
+    if (preBudget === 0 && preUsers.length > 0 && maxSeed < 150) {
+      preBudget = 1;
+    }
+    const keptPre =
+      preUsers.length > preBudget ? preUsers.slice(preUsers.length - preBudget) : preUsers;
+
+    const frameZeroSeed: any[] = [...keptPre];
+    if (marker && (keptPre.length > 0 || preUsers.length > 0)) {
+      frameZeroSeed.push(marker);
+    }
+    frameZeroSeed.push(...keptStartup);
+
+    for (let idx = 0; idx < frameZeroSeed.length; idx++) {
+      frameZeroSeed[idx].content_offset_seconds = parseFloat(
+        ((idx + 1) * 0.0001).toFixed(4)
       );
-      filteredComments.push(cloned);
+    }
+
+    filteredComments.push(...frameZeroSeed, ...inSliceLive);
+  } else {
+    for (const c of dataset.comments) {
+      if (!c || c._id === "dummy-end-message") continue;
+      const preComment = isFrameZeroSeededComment(c);
+      if (preComment && params.startOffsetSec > 0) {
+        // Subsequent games (Game 2+) or non-zero clips do not inherit broadcast go-live Frame-0 seed
+        continue;
+      }
+
+      let streamTime = Number(c.content_offset_seconds) || 0;
+      if (!preComment && resolvedGaps.length > 0) {
+        for (const gap of resolvedGaps) {
+          if (streamTime > gap.gapOffsetSec) {
+            streamTime -= gap.missingDurationSec;
+          }
+        }
+      }
+
+      if (streamTime >= params.startOffsetSec && streamTime <= effectiveEndOffsetSec) {
+        const cloned = JSON.parse(JSON.stringify(c));
+        if (preComment) {
+          cloned.content_offset_seconds = parseFloat(
+            Math.max(0.0001, streamTime - params.startOffsetSec).toFixed(4)
+          );
+        } else {
+          const rel = Math.max(0, streamTime - params.startOffsetSec);
+          cloned.content_offset_seconds = parseFloat(
+            (datasetHasPreStream && params.startOffsetSec === 0
+              ? Math.max(0.02, rel)
+              : rel
+            ).toFixed(3)
+          );
+        }
+        filteredComments.push(cloned);
+      }
     }
   }
 

@@ -869,7 +869,14 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
     };
 
     if (type === 'vod') {
-      if (vodChunkFiles.length === 0) {
+      const targetVodChunks = vodSpec?.customChunkRange
+        ? vodChunkFiles.filter((f) => {
+            const idx = getChunkIndex(f);
+            return idx >= vodSpec.customChunkRange!.startIdx && idx <= vodSpec.customChunkRange!.endIdx;
+          })
+        : vodChunkFiles;
+
+      if (targetVodChunks.length === 0) {
         addLog(`[Video] No VOD sequence files found to stitch.`);
         if (!preserveTaskOnSuccess) removeTask(taskId);
         return [];
@@ -878,22 +885,32 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
       const vodGameName = vodSpec?.gameName || taskObj?.gameName || taskObj?.currentGameName;
       const cleanName = vodGameName ? vodGameName.replace(/[^a-z0-9]/gi, '_').toLowerCase() : '';
       const outputSuffix = vodSpec?.outputSuffix || taskObj?.outputSuffix;
-      const vodOutputName = cleanName 
+      const customBase = vodSpec?.customOutputBaseName?.trim().replace(/\.(mp4|ts|json)$/i, '');
+
+      const vodOutputName = customBase
+        ? `${customBase}.ts`
+        : cleanName
         ? `${cleanName}_vod_backfill_${outputSuffix ? `${outputSuffix}_` : ''}${dateStr}.ts`
         : `vod_broadcast_${outputSuffix ? `${outputSuffix}_` : ''}${dateStr}.ts`;
 
       let probedVodDuration = 0;
       let vodStitchError: Error | null = null;
       try {
-        probedVodDuration = await stitchGroup(vodChunkFiles, vodOutputName, vodGameName ? `VOD Backfill (${vodGameName})` : 'VOD Backfill');
+        probedVodDuration = await stitchGroup(
+          targetVodChunks,
+          vodOutputName,
+          vodGameName ? `VOD (${vodGameName})` : 'VOD'
+        );
       } catch (err: any) {
         vodStitchError = err;
         addLog(`[Video Warning] Standalone VOD video stitching failed: ${err.message}. Proceeding with paired chat creation...`);
       }
 
-      // Generate paired chat JSON file for standalone VOD backfill if chat exists (skip in video_only mode)
+      // Generate paired chat JSON file for standalone VOD if chat exists (skip in video_only mode)
       const vodChatFilePath = vodSpec?.chatFilePath || taskObj?.chatFilePath || session?.chatFilePath;
-      const vodJsonOutputName = cleanName 
+      const vodJsonOutputName = customBase
+        ? `${customBase}.json`
+        : cleanName
         ? `${cleanName}_vod_backfill_${outputSuffix ? `${outputSuffix}_` : ''}${dateStr}.json`
         : `vod_broadcast_${outputSuffix ? `${outputSuffix}_` : ''}${dateStr}.json`;
       const vodOutChatPath = path.join(folderPath, vodJsonOutputName);
@@ -911,18 +928,18 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
 
       let pairedChatReady = false;
 
-      // 1. Check if the standalone backfill chat JSON was already generated directly upon download completion
+      // 1. Check if the standalone VOD chat JSON was already generated directly upon download completion
       if (captureMode !== 'video_only' && fs.existsSync(vodOutChatPath)) {
         try {
           const existingData = safeParseChatData(await fs.promises.readFile(vodOutChatPath, 'utf8'));
-          if (existingData && Array.isArray(existingData.comments) && existingData.comments.length > 0) {
-            // Update with true probed video duration if available to ensure exact length parity
+          if (existingData && Array.isArray(existingData.comments)) {
+            // Update with true probed video duration if available to ensure exact length parity (Rule 9)
             if (probedVodDuration > 0 && existingData.video) {
               existingData.video.end = probedVodDuration;
               existingData.video.length = probedVodDuration;
               await writeJsonAtomic(vodOutChatPath, existingData);
             }
-            addLog(`[VOD Chat] Standalone paired chat file already exists: ${vodJsonOutputName} (${existingData.comments.length} messages, duration: ${existingData.video?.length || 0}s).`);
+            addLog(`[VOD Chat] Standalone paired chat file ready: ${vodJsonOutputName} (${existingData.comments.length} messages, duration: ${existingData.video?.length || 0}s).`);
             pairedChatReady = true;
           }
         } catch (e) {}
@@ -939,7 +956,7 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           const fallbackChunkDur = vodSpec?.vodAvgSegmentDuration || taskObj?.vodAvgSegmentDuration || 2;
           const effectiveVodDurationSec = probedVodDuration > 0
             ? probedVodDuration
-            : Math.max(1, Math.round(vodChunkFiles.length * fallbackChunkDur));
+            : Math.max(1, Math.round(targetVodChunks.length * fallbackChunkDur));
 
           const sliceResult = await compileChatSlice({
             sourceChatFilePath: vodChatFilePath,
@@ -963,35 +980,46 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
         }
       }
 
-      // Check if auto-render is enabled for this channel or globally
+      // Check if auto-render is explicitly requested on the job or enabled for this channel / globally
       if (captureMode !== 'video_only' && pairedChatReady && fs.existsSync(vodOutChatPath)) {
-        const autoRender = channelLogin 
-          ? (state.config.channelAutoRender?.[channelLogin] ?? state.config.autoRenderChat ?? false)
-          : (state.config.autoRenderChat ?? false);
+        const autoRender =
+          vodSpec?.autoRenderOverride !== undefined
+            ? vodSpec.autoRenderOverride
+            : channelLogin
+            ? (state.config.channelAutoRender?.[channelLogin] ?? state.config.autoRenderChat ?? false)
+            : (state.config.autoRenderChat ?? false);
 
         if (autoRender && channelLogin) {
-          const resDim = getChatRenderDimensionsForGame(vodGameName, vodJsonOutputName);
-          addLog(`[VOD Chat] Triggering chat render for standalone VOD backfill: ${vodJsonOutputName} (${resDim.width}x${resDim.height}${resDim.isCustomProfile ? ` via profile "${resDim.matchedProfile}"` : ''})`);
+          const resDim = vodSpec?.customRenderDimensions
+            ? {
+                width: vodSpec.customRenderDimensions.width,
+                height: vodSpec.customRenderDimensions.height,
+                isCustomProfile: true,
+                matchedProfile: vodGameName || 'Custom',
+              }
+            : getChatRenderDimensionsForGame(vodGameName, vodJsonOutputName);
+          addLog(`[VOD Chat] Triggering chat render for VOD output: ${vodJsonOutputName} (${resDim.width}x${resDim.height}${resDim.isCustomProfile ? ` via profile "${resDim.matchedProfile}"` : ''})`);
           startChatRenderMultiple(channelLogin, folderPath, [{ filename: vodJsonOutputName, width: resDim.width, height: resDim.height }]);
         }
       }
 
       if (!vodStitchError && probedVodDuration > 0) {
-        addLog(`[Video] Cleaning up ${vodChunkFiles.length} temporary VOD sequence files...`);
-        for (const chunk of vodChunkFiles) {
+        addLog(`[Video] Cleaning up ${targetVodChunks.length} temporary VOD sequence files...`);
+        for (const chunk of targetVodChunks) {
           try {
             await fs.promises.unlink(path.join(folderPath, chunk));
           } catch (e) {}
         }
         addLog(`[Video] Successfully cleaned up temporary VOD sequence files.`);
-      } else {
+      } else if (vodStitchError) {
         addLog(`[Video] Retaining temporary VOD sequence files for recovery.`);
+        throw vodStitchError;
       }
 
       if (!preserveTaskOnSuccess) {
         removeTask(taskId);
       }
-      return [];
+      return pairedChatReady ? [vodJsonOutputName] : [];
     }
 
     const bufferMins = state.config.gameSwitchBufferMins ?? 5;
@@ -1158,6 +1186,8 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
                 baseOffsetSec,
                 baseSeq,
                 avgChunkDur,
+                includePreStreamSeed: i === 0,
+                maxPreStreamMessages: state.config.preStreamChatMaxMessages ?? 45,
               });
 
               if (!sliceResult) {
@@ -1502,6 +1532,8 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               baseOffsetSec,
               baseSeq,
               avgChunkDur,
+              includePreStreamSeed: i === 0,
+              maxPreStreamMessages: state.config.preStreamChatMaxMessages ?? 45,
             });
 
             if (!sliceResult) {

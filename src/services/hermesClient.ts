@@ -34,6 +34,65 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
 
   let hermesReconnectAttempts = 0;
   let hermesSkipAuth = false;
+  // Persist subscriptionId -> topic mappings across the entire broadcast lifecycle
+  // so hitless reconnects (`reconnect.url` / `SUB004` existing subscriptions) never lose topic resolution.
+  const subscriptionTopicMap = new Map<string, string>();
+
+  const topics = [
+    `predictions-channel-v1.${twitchId}`,
+    `polls.${twitchId}`,
+    `pinned-chat-updates-v1.${twitchId}`,
+    `community-points-channel-v1.${twitchId}`,
+    `hype-train-events-v1.${twitchId}`,
+    `raid.${twitchId}`,
+  ];
+
+  const topicShortPrefix: Record<string, string> = {
+    "predictions-channel-v1": "pred",
+    polls: "poll",
+    "pinned-chat-updates-v1": "pin",
+    "community-points-channel-v1": "cp",
+    "hype-train-events-v1": "ht",
+    raid: "raid",
+  };
+
+  // Twitch Hermes enforces a strict 36-character maximum on subscribe.id (SUB001).
+  // Short deterministic prefixes keep all 6 topic IDs <= 25 chars even for long numeric channel IDs.
+  const deterministicSubIdForTopic = (topicName: string) => {
+    const dotIdx = topicName.indexOf(".");
+    const base = dotIdx >= 0 ? topicName.slice(0, dotIdx) : topicName;
+    const suffix = dotIdx >= 0 ? topicName.slice(dotIdx + 1) : "";
+    const shortBase = topicShortPrefix[base] || base.slice(0, 8);
+    return `sub_${shortBase}_${suffix}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 36);
+  };
+
+  const inferTopicFromInnerPayload = (inner: any): string => {
+    if (!inner || typeof inner !== "object") return "";
+    const rawType = String(inner.type || "");
+    if (inner.data?.event && (rawType.startsWith("event-") || inner.data.event.outcomes)) {
+      return `predictions-channel-v1.${twitchId}`;
+    }
+    if (inner.data?.poll || rawType.startsWith("POLL_")) {
+      return `polls.${twitchId}`;
+    }
+    if (
+      rawType === "pin-message" ||
+      rawType === "unpin-message" ||
+      rawType === "update-message"
+    ) {
+      return `pinned-chat-updates-v1.${twitchId}`;
+    }
+    if (inner.data?.redemption || rawType === "reward-redeemed") {
+      return `community-points-channel-v1.${twitchId}`;
+    }
+    if (rawType.startsWith("hype-train")) {
+      return `hype-train-events-v1.${twitchId}`;
+    }
+    if (inner.raid || rawType.startsWith("raid_")) {
+      return `raid.${twitchId}`;
+    }
+    return "";
+  };
 
   function connectHermesWebSocket(overrideUrl?: string): void {
     const activeSession = state.activeDownloadSessions[channelLogin];
@@ -57,20 +116,26 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
     }
 
     let watchdogTimer: NodeJS.Timeout | null = null;
+    let welcomeTimeoutTimer: NodeJS.Timeout | null = null;
     const clearWatchdog = () => {
+      if (welcomeTimeoutTimer) {
+        clearTimeout(welcomeTimeoutTimer);
+        welcomeTimeoutTimer = null;
+      }
       if (watchdogTimer) {
         clearInterval(watchdogTimer);
+        // Only clear the shared session reference if it still belongs to THIS socket
+        if (activeSession.hermesKeepaliveInterval === watchdogTimer) {
+          activeSession.hermesKeepaliveInterval = null;
+        }
         watchdogTimer = null;
-      }
-      if (activeSession.hermesKeepaliveInterval) {
-        clearInterval(activeSession.hermesKeepaliveInterval);
-        activeSession.hermesKeepaliveInterval = null;
       }
     };
 
     const clientId =
       (state.config.browserClientId || DEFAULT_TWITCH_BROWSER_CLIENT_ID).trim() ||
       DEFAULT_TWITCH_BROWSER_CLIENT_ID;
+    const isHitlessMigration = Boolean(overrideUrl);
     const targetUrl = overrideUrl || `wss://hermes.twitch.tv/v1?clientId=${encodeURIComponent(clientId)}`;
 
     const hermesWs = new WebSocket(targetUrl, {
@@ -81,39 +146,51 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
       },
     });
 
-    const socketToRetireOnWelcome = overrideUrl ? prevSocket : null;
+    const socketToRetireOnWelcome = isHitlessMigration ? prevSocket : null;
     activeSession.hermesWs = hermesWs;
     activeSession.pubsubWs = hermesWs;
 
-    const subscriptionTopicMap = new Map<string, string>();
+    // Track per-request topic bindings so SUB004 duplicate responses can also map existingSubscriptionId -> topic
+    const pendingReqTopicMap = new Map<string, string>();
     let lastHermesFrameMs = Date.now();
-    let recoveryUrl: string | undefined = undefined;
-    let confirmedSubscriptions = 0;
+    let confirmedTopics = new Set<string>();
     let hasLoggedSubscribed = false;
+    let hasReceivedWelcome = false;
     let isReplacedByReconnect = false;
-
-    const topics = [
-      `predictions-channel-v1.${twitchId}`,
-      `polls.${twitchId}`,
-      `pinned-chat-updates-v1.${twitchId}`,
-      `community-points-channel-v1.${twitchId}`,
-      `hype-train-events-v1.${twitchId}`,
-      `raid.${twitchId}`,
-    ];
 
     const makeId = (prefix: string) =>
       `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 
+    // Guard against stalled TLS handshakes or dead recovery URLs that never emit `welcome`
+    welcomeTimeoutTimer = setTimeout(() => {
+      if (hasReceivedWelcome || isReplacedByReconnect) return;
+      addLog(
+        `[Hermes] Timed out waiting for welcome handshake on @${channelLogin}${
+          isHitlessMigration ? " (hitless migration URL)" : ""
+        }. Reconnecting cleanly...`
+      );
+      clearWatchdog();
+      try {
+        hermesWs.terminate();
+      } catch {
+        try {
+          hermesWs.close();
+        } catch {}
+      }
+    }, 15_000);
+
     const sendHermesSubscriptions = () => {
       const nowIso = new Date().toISOString();
       for (const topicName of topics) {
-        const subId = makeId("sub");
+        const subId = deterministicSubIdForTopic(topicName);
+        const reqId = makeId("req");
         subscriptionTopicMap.set(subId, topicName);
+        pendingReqTopicMap.set(reqId, topicName);
         try {
           hermesWs.send(
             JSON.stringify({
               type: "subscribe",
-              id: makeId("req"),
+              id: reqId,
               subscribe: {
                 id: subId,
                 type: "pubsub",
@@ -186,11 +263,13 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
 
       // 1. Hermes Welcome Handshake
       if (packet.type === "welcome") {
+        hasReceivedWelcome = true;
+        if (welcomeTimeoutTimer) {
+          clearTimeout(welcomeTimeoutTimer);
+          welcomeTimeoutTimer = null;
+        }
         hermesReconnectAttempts = 0;
         const keepaliveSec = Number(packet.welcome?.keepaliveSec) || 15;
-        if (packet.welcome?.recoveryUrl && typeof packet.welcome.recoveryUrl === "string") {
-          recoveryUrl = packet.welcome.recoveryUrl;
-        }
         startWatchdog(keepaliveSec);
 
         if (socketToRetireOnWelcome && socketToRetireOnWelcome !== hermesWs) {
@@ -241,42 +320,64 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
         return;
       }
 
-      // 4. Subscription Confirmation
+      // 4. Subscription Confirmation (including SUB004 duplicate subscription on hitless recovery)
       if (packet.type === "subscribeResponse") {
         const resStatus = String(packet.subscribeResponse?.result || "").toLowerCase();
+        const errorCode = String(packet.subscribeResponse?.errorCode || "").toUpperCase();
         const subId = packet.subscribeResponse?.subscription?.id;
-        if (resStatus === "ok") {
-          confirmedSubscriptions++;
+        const parentId = packet.parentId;
+        const resolvedTopic =
+          (parentId && pendingReqTopicMap.get(parentId)) ||
+          (subId && subscriptionTopicMap.get(subId)) ||
+          "";
+
+        if (errorCode === "SUB004") {
+          const existingSubId = packet.subscribeResponse?.SUB004?.existingSubscriptionId;
+          if (existingSubId && resolvedTopic) {
+            subscriptionTopicMap.set(String(existingSubId), resolvedTopic);
+          }
+        }
+
+        if (resStatus === "ok" || errorCode === "SUB004") {
+          if (resolvedTopic) {
+            confirmedTopics.add(resolvedTopic);
+          }
+          const confirmedCount = confirmedTopics.size;
           if (!curSession.hermesConnected) {
             curSession.hermesConnected = true;
             emitSessionsDelta(true);
           }
-          if (!hasLoggedSubscribed && confirmedSubscriptions >= topics.length) {
+          if (!hasLoggedSubscribed && confirmedCount >= topics.length) {
             hasLoggedSubscribed = true;
             addLog(
-              `[Hermes] Subscribed to ${confirmedSubscriptions}/${topics.length} live broadcast overlay topics for @${channelLogin} (Predictions, Polls, Pinned Messages, Channel Points, Hype Trains, Raids).`
+              `[Hermes] ${
+                isHitlessMigration ? "Migrated & verified" : "Subscribed to"
+              } ${confirmedCount}/${topics.length} live broadcast overlay topics for @${channelLogin} (Predictions, Polls, Pinned Messages, Channel Points, Hype Trains, Raids).`
             );
-          } else if (!hasLoggedSubscribed && confirmedSubscriptions === 1) {
+          } else if (!hasLoggedSubscribed && confirmedCount === 1) {
             setTimeout(() => {
               if (
                 !hasLoggedSubscribed &&
-                confirmedSubscriptions > 0 &&
+                confirmedTopics.size > 0 &&
                 state.activeDownloadSessions[channelLogin] &&
                 !state.activeDownloadSessions[channelLogin].isStopped
               ) {
                 hasLoggedSubscribed = true;
                 addLog(
-                  `[Hermes] Subscribed to ${confirmedSubscriptions}/${topics.length} live broadcast overlay topics for @${channelLogin}.`
+                  `[Hermes] ${
+                    isHitlessMigration ? "Migrated & verified" : "Subscribed to"
+                  } ${confirmedTopics.size}/${topics.length} live broadcast overlay topics for @${channelLogin}.`
                 );
               }
             }, 2000);
           }
         } else {
-          const failedTopic = subId ? subscriptionTopicMap.get(subId) : "unknown";
+          const failedTopic = resolvedTopic || "unknown";
+          const errDetail = packet.subscribeResponse?.error
+            ? `${errorCode || resStatus} (${packet.subscribeResponse.error})`
+            : errorCode || resStatus;
           addLog(
-            `[Hermes] Topic subscription notice on @${channelLogin} (${failedTopic}): ${
-              packet.subscribeResponse?.errorCode || resStatus
-            }`
+            `[Hermes] Topic subscription notice on @${channelLogin} (${failedTopic}): ${errDetail}`
           );
         }
         return;
@@ -284,8 +385,10 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
 
       // 5. Server-Requested Hitless Reconnect
       if (packet.type === "reconnect" || packet.type === "RECONNECT") {
-        const nextUrl = packet.reconnect?.url || recoveryUrl;
+        const nextUrl = packet.reconnect?.url;
         isReplacedByReconnect = true;
+        // Stop this socket's watchdog immediately so retiring it never interferes with the replacement socket
+        clearWatchdog();
         addLog(`[Hermes] Server requested hitless reconnect for @${channelLogin}. Migrating overlay socket...`);
         connectHermesWebSocket(
           typeof nextUrl === "string" && nextUrl.startsWith("wss://") ? nextUrl : undefined
@@ -318,6 +421,19 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
             inner = rawPubsub;
           }
         }
+
+        // Fallback: if Twitch ever delivers a notification with an unrecognized subscription ID
+        // (e.g., carried over from an earlier server session), infer the topic from the PubSub payload
+        // and self-heal subscriptionTopicMap so zero events are silently dropped.
+        if (!topic && inner) {
+          const inferredTopic = inferTopicFromInnerPayload(inner);
+          if (inferredTopic) {
+            topic = inferredTopic;
+            if (subId) {
+              subscriptionTopicMap.set(String(subId), inferredTopic);
+            }
+          }
+        }
       } else if (packet.type === "MESSAGE" && packet.data?.topic && packet.data?.message) {
         topic = packet.data.topic;
         try {
@@ -328,6 +444,13 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
       }
 
       if (!topic || !inner) {
+        if (packet.type === "notification") {
+          addLog(
+            `[Hermes] Ignored unmapped notification on @${channelLogin} (subId=${
+              packet.notification?.subscription?.id || "none"
+            }, innerType=${inner?.type || "unknown"}).`
+          );
+        }
         return;
       }
 
@@ -370,17 +493,7 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
         }
 
         let category = "prediction_updated";
-        if (inner.type === "event-created" || !prev) {
-          category = "prediction_created";
-          addLog(
-            `[PubSub] Prediction started on @${channelLogin}: "${ev.title}" (${outcomes
-              .map((o: any) => o.title)
-              .join(" vs ")})`
-          );
-        } else if (inner.type === "event-locked" || (status === "LOCKED" && prev.status !== "LOCKED")) {
-          category = "prediction_locked";
-          addLog(`[PubSub] Prediction locked on @${channelLogin}: "${ev.title}"`);
-        } else if (status === "RESOLVED" && prev.status !== "RESOLVED") {
+        if (status === "RESOLVED" && prev?.status !== "RESOLVED") {
           category = "prediction_resolved";
           const winner = outcomes.find((o: any) => o.id === ev.winning_outcome_id);
           addLog(
@@ -388,9 +501,19 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
               winner?.title || ev.winning_outcome_id
             }"`
           );
-        } else if ((status === "CANCELED" || status === "CANCELLED") && prev.status !== status) {
+        } else if ((status === "CANCELED" || status === "CANCELLED") && prev?.status !== status) {
           category = "prediction_canceled";
           addLog(`[PubSub] Prediction canceled on @${channelLogin}: "${ev.title}"`);
+        } else if (inner.type === "event-locked" || (status === "LOCKED" && prev?.status !== "LOCKED")) {
+          category = "prediction_locked";
+          addLog(`[PubSub] Prediction locked on @${channelLogin}: "${ev.title}"`);
+        } else if (inner.type === "event-created" || !prev) {
+          category = "prediction_created";
+          addLog(
+            `[PubSub] Prediction started on @${channelLogin}: "${ev.title}" (${outcomes
+              .map((o: any) => o.title)
+              .join(" vs ")})`
+          );
         }
 
         lastPredictionTracker.set(predId, { sig, ts: nowMs, status });
@@ -728,7 +851,7 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
           deltaTrain.level = rawLevel;
         }
 
-        const rawGoal = d.progress?.level?.goal ?? d.goal;
+        const rawGoal = d.progress?.goal ?? d.progress?.level?.goal ?? d.goal;
         if (rawGoal !== undefined && rawGoal !== null) {
           deltaTrain.goal = rawGoal;
         }
@@ -825,7 +948,7 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
       hermesWs.removeListener("error", handleHermesError);
     };
 
-    const handleHermesClose = () => {
+    const handleHermesClose = (code?: number) => {
       cleanupHermesListeners();
       if (isReplacedByReconnect) return;
 
@@ -842,13 +965,20 @@ export function attachHermesOverlayClient(options: HermesOverlayClientOptions): 
         const baseDelayMs = Math.min(30_000, 2000 * Math.pow(2, Math.min(4, hermesReconnectAttempts - 1)));
         const jitterMs = Math.floor(Math.random() * 1000);
         const delayMs = baseDelayMs + jitterMs;
-        const reconnectTarget = hermesReconnectAttempts === 1 && recoveryUrl ? recoveryUrl : undefined;
+        if (hermesReconnectAttempts === 1) {
+          addLog(
+            `[Hermes] Overlay socket closed (code ${code ?? "unknown"}) on @${channelLogin}. Reconnecting to fresh Hermes session in ${(
+              delayMs / 1000
+            ).toFixed(1)}s...`
+          );
+        }
+        // Always reconnect to a fresh primary Hermes URL on unexpected disconnects so we never stall on an expired recoveryUrl
         curSession.hermesReconnectTimer = setTimeout(() => {
           if (
             state.activeDownloadSessions[channelLogin] &&
             !state.activeDownloadSessions[channelLogin].isStopped
           ) {
-            connectHermesWebSocket(reconnectTarget);
+            connectHermesWebSocket();
           }
         }, delayMs);
       }

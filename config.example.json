@@ -15,6 +15,10 @@
   "longGameAutospliceEnabled": true,
   "longGameAutospliceTriggerHours": 9,
   "longGameAutospliceCutHours": 8,
+  "preStreamChatEnabled": true,
+  "preStreamChatDynamicLookback": true,
+  "preStreamChatMaxMessages": 45,
+  "preStreamChatLookbackMins": 60,
   "tdPath": "C:\\TwitchDownloader\\TwitchDownloaderCLI.exe",
   "chatRender": {
     "syncOffset": -2.5,

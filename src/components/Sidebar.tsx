@@ -1,9 +1,9 @@
 import React from "react";
-import { Activity, HardDrive, Settings, Terminal, Tv } from "lucide-react";
+import { Activity, Film, HardDrive, Settings, Terminal, Tv } from "lucide-react";
 import type { SystemHealth } from "../types";
 import { formatBytes, formatUptime } from "../utils/formatters";
 
-export type AppTab = "dashboard" | "settings" | "logs";
+export type AppTab = "dashboard" | "vod_browser" | "settings" | "logs";
 
 interface SidebarProps {
   activeTab: AppTab;
@@ -32,7 +32,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               VOD Automator
             </h1>
             <p className="text-xs text-purple-400 font-mono tabular-nums font-medium">
-              v6.0.0
+              v6.2.7
             </p>
           </div>
         </div>
@@ -50,6 +50,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <Tv className="w-4.5 h-4.5" />
           <span>Livestream Monitor</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectTab("vod_browser")}
+          className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+            activeTab === "vod_browser"
+              ? "bg-purple-600/10 text-purple-400 border border-purple-500/20"
+              : "text-gray-400 hover:bg-white/5 hover:text-white border border-transparent"
+          }`}
+        >
+          <Film className="w-4.5 h-4.5" />
+          <span>VOD Browser</span>
         </button>
         <button
           type="button"

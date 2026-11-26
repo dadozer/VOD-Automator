@@ -14,7 +14,7 @@ import {
   inspectMp4InitBuffer
 } from "./twitch";
 import { startLiveChatDownload, startChatRenderMultiple, flushPendingChatWrites } from "./chat";
-import { sealMasterChatFileFromJournal, hasChatSource } from "./chatCompiler";
+import { sealMasterChatFileFromJournal, hasChatSource, flushBroadcastEventWrites } from "./chatCompiler";
 import {
   updateSessionManifest,
   appendSegmentTimelineEntry,
@@ -1986,6 +1986,7 @@ export async function executeResumeVodBackfill(
       }
 
       flushPendingChatWrites(session);
+      await flushBroadcastEventWrites(session.eventsFilePath || session.chatFilePath);
 
       if (session.chatStream) {
         await new Promise<void>((resolve) => {
@@ -2022,10 +2023,12 @@ export async function executeResumeVodBackfill(
         }
 
         try {
+          const hasMultiOrBufferedGames = Array.isArray(session.games) && session.games.length > 0;
           const sealed = await sealMasterChatFileFromJournal(session.chatFilePath, {
             channelLogin,
             session,
             durationSec: duration,
+            keepJournalSidecars: hasMultiOrBufferedGames,
           });
           if (sealed) {
             const lengthLabel = session.captureMode === 'chat_only' ? 'broadcast duration' : 'video length';

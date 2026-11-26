@@ -2,8 +2,8 @@ import express from "express";
 import fs from "fs";
 import path from "path";
 import checkDiskSpace from "check-disk-space";
-import { spawn, exec, execFile } from "child_process";
 import { state, addLog, updateTask, removeTask, scheduleStateSave, flushStateSync, LOG_FILE, LOG_ROTATED_FILE, cleanChannelName, PROJECT_ROOT, saveConfigAtomic, getResolvedSavePath, normalizeConfigSavePath, getChatRenderDimensionsForChatFile, getChatRenderDimensionsForGame } from "../services/state";
+import { openFolderInOs } from "../services/osExplorer";
 import { stopActiveDownload, startMonitoring, stopMonitoringTimer, backfillVod, triggerFinalizeFlow, manualSpliceGame, overrideGameSwitchBuffer, formatTimestamp, executeResumeStitchGap, executeResumeVodBackfill, refreshMediaPlaylist } from "../services/download";
 import { enqueueCompilationJob, abortAllFfmpegProcesses } from "../services/video";
 import { downloadVodChat, startChatRenderMultiple, startManualChatRender, resolveLiveChatBackfill, abortAllChatProcesses, abortChatProcess, refreshLiveChatAuth } from "../services/chat";
@@ -16,86 +16,23 @@ import {
   emitLogsCleared,
   getConnectedSseClientCount,
 } from "../services/eventBus";
-import type { CaptureMode, CompilationJobSpec, GameResolutionProfile, SessionsDeltaPayload, Status } from "../types";
+import {
+  queryVodBrowserCatalog,
+  getSingleVodCatalogItem,
+  startVodBrowserDownload,
+  cancelVodBrowserTask,
+} from "../services/vodBrowser";
+import type {
+  CaptureMode,
+  CompilationJobSpec,
+  GameResolutionProfile,
+  SessionsDeltaPayload,
+  Status,
+  VodArchiveType,
+  VodDownloadRequest,
+} from "../types";
 
-export async function openFolderInOs(targetPath?: string): Promise<{ success: boolean; folderPath: string; error?: string }> {
-  let resolved: string;
-  if (!targetPath) {
-    resolved = getResolvedSavePath();
-  } else if (targetPath.toLowerCase().includes("newdownloader")) {
-    const afterDownloads = targetPath.replace(/^.*?[\\/]downloads[\\/]?/i, '');
-    resolved = afterDownloads ? path.join(getResolvedSavePath(), afterDownloads) : getResolvedSavePath();
-  } else if (path.isAbsolute(targetPath)) {
-    resolved = path.normalize(targetPath);
-  } else {
-    resolved = path.resolve(PROJECT_ROOT, targetPath);
-  }
-  try {
-    if (!fs.existsSync(resolved)) {
-      await fs.promises.mkdir(resolved, { recursive: true }).catch(() => {});
-    }
-  } catch (e) {}
-
-  addLog(`[Explorer] Opening folder in OS file manager: ${resolved}`);
-
-  return new Promise((resolve) => {
-    try {
-      if (process.platform === 'win32') {
-        const winPath = path.normalize(resolved);
-        const explorerExe = path.join(process.env.WINDIR || 'C:\\Windows', 'explorer.exe');
-        
-        let settled = false;
-        const child = spawn(explorerExe, [winPath], {
-          detached: true,
-          stdio: 'ignore'
-        });
-
-        child.on('error', (err) => {
-          if (settled) return;
-          settled = true;
-          addLog(`[Explorer] Direct explorer spawn failed (${err.message}). Trying shell start...`);
-          exec(`start "" "${winPath}"`, (execErr) => {
-            if (execErr) {
-              addLog(`[Explorer] Error opening folder: ${execErr.message}`);
-              resolve({ success: false, folderPath: winPath, error: execErr.message });
-            } else {
-              resolve({ success: true, folderPath: winPath });
-            }
-          });
-        });
-
-        setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            child.unref();
-            resolve({ success: true, folderPath: winPath });
-          }
-        }, 200);
-      } else if (process.platform === 'darwin') {
-        execFile('open', [resolved], (err) => {
-          if (err) {
-            addLog(`[Explorer] Error opening folder on macOS: ${err.message}`);
-            resolve({ success: false, folderPath: resolved, error: err.message });
-          } else {
-            resolve({ success: true, folderPath: resolved });
-          }
-        });
-      } else {
-        execFile('xdg-open', [resolved], (err) => {
-          if (err) {
-            addLog(`[Explorer] Error opening folder on Linux: ${err.message}`);
-            resolve({ success: false, folderPath: resolved, error: err.message });
-          } else {
-            resolve({ success: true, folderPath: resolved });
-          }
-        });
-      }
-    } catch (err: any) {
-      addLog(`[Explorer] Exception opening folder: ${err.message}`);
-      resolve({ success: false, folderPath: resolved, error: err.message });
-    }
-  });
-}
+export { openFolderInOs };
 
 export function setupRoutes(app: express.Application) {
   // API Routes
@@ -150,6 +87,14 @@ export function setupRoutes(app: express.Application) {
       8,
       0.25,
       state.config.longGameAutospliceTriggerHours
+    );
+    state.config.preStreamChatEnabled = state.config.preStreamChatEnabled !== false;
+    state.config.preStreamChatDynamicLookback = state.config.preStreamChatDynamicLookback !== false;
+    state.config.preStreamChatMaxMessages = Math.round(
+      toNum(state.config.preStreamChatMaxMessages, 45, 5, 150)
+    );
+    state.config.preStreamChatLookbackMins = Math.round(
+      toNum(state.config.preStreamChatLookbackMins, 60, 5, 10080)
     );
 
     if (state.config.chatRender) {
@@ -813,7 +758,7 @@ export function setupRoutes(app: express.Application) {
     return res.json({ success: true, count });
   });
 
-  app.post('/api/tasks/:taskId/action', (req, res) => {
+  app.post('/api/tasks/:taskId/action', async (req, res) => {
     const { taskId } = req.params;
     const { action } = req.body;
     const task = state.activeTasks[taskId];
@@ -929,12 +874,11 @@ export function setupRoutes(app: express.Application) {
 
     if (action === 'open_folder') {
       const folderToOpen = task.folderPath || getResolvedSavePath();
-      openFolderInOs(folderToOpen).then((result) => {
-        if (!result.success) {
-          addLog(`[Explorer] Could not open folder for task ${taskId}: ${result.error}`);
-        }
-      });
-      return res.json({ success: true, folderPath: folderToOpen });
+      const result = await openFolderInOs(folderToOpen);
+      if (!result.success) {
+        addLog(`[Explorer] Could not open folder for task ${taskId}: ${result.error}`);
+      }
+      return res.json(result);
     }
 
     if (action === 'retry_stitch') {
@@ -1033,7 +977,59 @@ export function setupRoutes(app: express.Application) {
       return res.json({ success: true });
     }
 
+    if (action === 'cancel' && taskId.startsWith('vod_browser_')) {
+      cancelVodBrowserTask(taskId);
+      return res.json({ success: true });
+    }
+
     res.status(400).json({ error: "Unknown task action" });
+  });
+
+  // VOD Browser Endpoints
+  app.get("/api/vods/catalog", async (req, res) => {
+    try {
+      const query = String(req.query.q || req.query.channel || "").trim();
+      if (!query) {
+        return res.status(400).json({ error: "Enter a Twitch channel handle or VOD URL / ID." });
+      }
+      const rawType = String(req.query.type || "ARCHIVE").toUpperCase();
+      const archiveType: VodArchiveType =
+        rawType === "HIGHLIGHT" || rawType === "UPLOAD" ? rawType : "ARCHIVE";
+      const limit = Math.max(1, Math.min(30, parseInt(String(req.query.limit || "12"), 10) || 12));
+      const after = req.query.after ? String(req.query.after) : undefined;
+
+      const catalog = await queryVodBrowserCatalog({
+        query,
+        archiveType,
+        limit,
+        after,
+      });
+      return res.json(catalog);
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to load VOD catalog." });
+    }
+  });
+
+  app.get("/api/vods/:vodId", async (req, res) => {
+    try {
+      const item = await getSingleVodCatalogItem(req.params.vodId);
+      return res.json(item);
+    } catch (err: any) {
+      return res.status(404).json({ error: err?.message || "VOD not found." });
+    }
+  });
+
+  app.post("/api/vods/download", async (req, res) => {
+    try {
+      const payload = (req.body || {}) as VodDownloadRequest;
+      if (!payload.vodId) {
+        return res.status(400).json({ error: "vodId is required." });
+      }
+      const result = await startVodBrowserDownload(payload);
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to start VOD download." });
+    }
   });
 
   app.post("/api/render/manual", async (req, res) => {
