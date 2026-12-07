@@ -1,7 +1,30 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { Config } from "../types";
+import type {
+  ChannelMetadataCounter,
+  CompositorAnchor,
+  CompositorConfig,
+  CompositorEncoder,
+  CompositorGameProfile,
+  CompositorLayoutMode,
+  CompositorLayoutSettings,
+  CompositorLookaheadLevel,
+  CompositorMultipassMode,
+  CompositorRateControl,
+  CompositorResolutionMode,
+  CompositorScaleMode,
+  CompositorSplitEncodeMode,
+  Config,
+  LogVerbosity,
+} from "../types";
+
+export function normalizeLogVerbosity(raw: unknown): LogVerbosity {
+  if (raw === "minimal" || raw === "standard" || raw === "verbose" || raw === "debug") {
+    return raw;
+  }
+  return "minimal";
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +107,33 @@ export function resolveSavePathFromRoot(configuredPath?: string): string {
   return path.resolve(PROJECT_ROOT, norm);
 }
 
+export function normalizeConfigExportPath(inputPath: unknown): string {
+  if (!inputPath || typeof inputPath !== "string") {
+    return "exports";
+  }
+  const p = inputPath.trim().replace(/^["']|["']$/g, "");
+  if (!p || p === "." || p === "./" || p === ".\\") {
+    return "exports";
+  }
+  // Disallow parent directory traversal
+  if (p.includes("..")) {
+    return "exports";
+  }
+  if (path.isAbsolute(p)) {
+    const rel = path.relative(PROJECT_ROOT, p);
+    if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel || "exports";
+    }
+    return p;
+  }
+  return p.replace(/^[./\\]+/, "") || "exports";
+}
+
+export function resolveExportPathFromRoot(configuredPath?: string): string {
+  const norm = normalizeConfigExportPath(configuredPath);
+  return path.isAbsolute(norm) ? path.normalize(norm) : path.resolve(PROJECT_ROOT, norm);
+}
+
 export function resolveTdExecutablePath(configuredTdPath?: string): string {
   const raw = configuredTdPath?.trim();
   if (raw) {
@@ -129,6 +179,7 @@ export const defaultConfig: Config = {
   autoStartMonitoring: false,
   autoRenderChat: false,
   channelAutoRender: {},
+  channelAutoComposite: {},
   channelCaptureModes: {},
   gameSwitchBufferMins: 5,
   offlineGracePeriodMins: 5,
@@ -139,6 +190,7 @@ export const defaultConfig: Config = {
   preStreamChatDynamicLookback: true,
   preStreamChatMaxMessages: 45,
   preStreamChatLookbackMins: 60,
+  logVerbosity: "minimal",
   tdPath: "C:\\TwitchDownloader\\TwitchDownloaderCLI.exe",
   chatRender: {
     syncOffset: -2.5,
@@ -212,7 +264,326 @@ export const defaultConfig: Config = {
     powerUps: true,
     sharedChatBadge: true,
   },
+  compositor: {
+    exportPath: "exports",
+    encoder: "hevc_nvenc",
+    rateControl: "vbr",
+    bitrateMbps: 20,
+    maxBitrateMbps: 28,
+    cqLevel: 16,
+    preset: "p6",
+    resolutionMode: "match_source",
+    useHwDecode: true,
+    useSplitFrameEncode: true,
+    splitEncodeMode: "3",
+    nvencMultipass: "fullres",
+    nvenc10Bit: true,
+    nvencLookahead: 32,
+    nvencLookaheadLevel: "2",
+    nvencAqStrength: 10,
+    nvencBFrames: 2,
+    nvencMaxQp: 20,
+    fastStart: true,
+    autoComposite: false,
+    autoDeleteInputs: false,
+    serializeWithChatRender: true,
+    maxConcurrentJobs: 1,
+    defaultLayout: {
+      layoutMode: "overlay",
+      anchor: "top-right",
+      offsetX: 0,
+      offsetY: 0,
+      scaleMode: "height_percent",
+      heightPercent: 65,
+      scalePercent: 100,
+      opacity: 1,
+      chatSyncOffsetSec: 0,
+      sideBySideChatSide: "right",
+      sideBySideGameFit: "fit",
+      sideBySideBgColor: "#000000",
+    },
+    gameProfiles: [],
+    enableYoutubeMetadata: true,
+    writeMetadataSidecar: true,
+    titleTemplate:
+      "{CustomTitle} - {Streamer} Stream {StreamNumber} ({GameLabel} Stream {GameStreamNumber})",
+    descriptionTemplate: [
+      "{YoutubeTitle}",
+      "",
+      "Streamed live on {Date} by {Streamer} (https://www.twitch.tv/{Channel})",
+      "Category: {Game}",
+      "{VodLine}",
+      "{BroadcastTitlesSection}",
+    ].join("\n"),
+    defaultTags: "twitch, vod, full stream, chat replay",
+    channelCounters: {},
+  },
 };
+
+export const VALID_COMPOSITOR_ENCODERS: CompositorEncoder[] = [
+  "hevc_nvenc",
+  "av1_nvenc",
+  "h264_nvenc",
+  "hevc_amf",
+  "h264_amf",
+  "hevc_qsv",
+  "h264_qsv",
+  "libx265",
+  "libx264",
+];
+
+const VALID_LAYOUT_MODES: CompositorLayoutMode[] = ["overlay", "side_by_side"];
+const VALID_ANCHORS: CompositorAnchor[] = [
+  "top-left",
+  "top-right",
+  "bottom-left",
+  "bottom-right",
+  "center-left",
+  "center-right",
+  "custom",
+];
+const VALID_SCALE_MODES: CompositorScaleMode[] = ["height_percent", "native", "scale_percent"];
+const VALID_RESOLUTION_MODES: CompositorResolutionMode[] = [
+  "match_source",
+  "force_1440p",
+  "force_1080p",
+];
+const VALID_RATE_CONTROLS: CompositorRateControl[] = ["vbr", "cq"];
+const VALID_MULTIPASS_MODES: CompositorMultipassMode[] = ["disabled", "qres", "fullres"];
+const VALID_LOOKAHEAD_LEVELS: CompositorLookaheadLevel[] = ["auto", "0", "1", "2", "3"];
+const VALID_PRESETS = new Set([
+  "p1",
+  "p2",
+  "p3",
+  "p4",
+  "p5",
+  "p6",
+  "p7",
+  "ultrafast",
+  "superfast",
+  "veryfast",
+  "faster",
+  "fast",
+  "medium",
+  "slow",
+  "speed",
+  "balanced",
+  "quality",
+]);
+
+function clampNum(val: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof val === "number" ? val : parseFloat(String(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function sanitizeCompositorLayout(
+  raw: Partial<CompositorLayoutSettings> | undefined | null,
+  fallback?: CompositorLayoutSettings
+): CompositorLayoutSettings {
+  const base = fallback || defaultConfig.compositor!.defaultLayout;
+  const r = raw || {};
+  const bg = typeof r.sideBySideBgColor === "string" && /^#[0-9a-fA-F]{6}$/.test(r.sideBySideBgColor.trim())
+    ? r.sideBySideBgColor.trim()
+    : base.sideBySideBgColor;
+
+  return {
+    layoutMode: VALID_LAYOUT_MODES.includes(r.layoutMode as CompositorLayoutMode)
+      ? (r.layoutMode as CompositorLayoutMode)
+      : base.layoutMode,
+    anchor: VALID_ANCHORS.includes(r.anchor as CompositorAnchor)
+      ? (r.anchor as CompositorAnchor)
+      : base.anchor,
+    offsetX: Math.round(clampNum(r.offsetX, base.offsetX, -3840, 3840)),
+    offsetY: Math.round(clampNum(r.offsetY, base.offsetY, -2160, 2160)),
+    scaleMode: VALID_SCALE_MODES.includes(r.scaleMode as CompositorScaleMode)
+      ? (r.scaleMode as CompositorScaleMode)
+      : base.scaleMode,
+    heightPercent: Math.round(clampNum(r.heightPercent, base.heightPercent, 15, 100) * 10) / 10,
+    scalePercent: Math.round(clampNum(r.scalePercent, base.scalePercent, 10, 300) * 10) / 10,
+    opacity: Math.round(clampNum(r.opacity, base.opacity, 0.1, 1) * 100) / 100,
+    chatSyncOffsetSec: Math.round(clampNum(r.chatSyncOffsetSec, base.chatSyncOffsetSec, -120, 120) * 100) / 100,
+    sideBySideChatSide: r.sideBySideChatSide === "left" ? "left" : "right",
+    sideBySideGameFit: r.sideBySideGameFit === "fill" ? "fill" : "fit",
+    sideBySideBgColor: bg,
+  };
+}
+
+export function sanitizeCompositorConfig(raw: Partial<CompositorConfig> | undefined | null): CompositorConfig {
+  const def = defaultConfig.compositor!;
+  const r = raw || {};
+  const defaultLayout = sanitizeCompositorLayout(r.defaultLayout, def.defaultLayout);
+
+  const dedupedProfiles = new Map<string, CompositorGameProfile>();
+  if (Array.isArray(r.gameProfiles)) {
+    for (const item of r.gameProfiles) {
+      if (!item || typeof item.gameName !== "string") continue;
+      const cleanName = item.gameName.trim();
+      if (!cleanName) continue;
+      dedupedProfiles.set(cleanName.toLowerCase(), {
+        gameName: cleanName,
+        ...sanitizeCompositorLayout(item, defaultLayout),
+      });
+    }
+  }
+
+  const sanitizedCounters: Record<string, ChannelMetadataCounter> = {};
+  if (r.channelCounters && typeof r.channelCounters === "object") {
+    for (const [key, entry] of Object.entries(r.channelCounters)) {
+      const cleanedLogin = cleanChannelName(entry?.channelLogin || key);
+      if (!cleanedLogin) continue;
+      const gamesMap: Record<string, { displayName: string; nextStreamNumber: number }> = {};
+      if (entry?.games && typeof entry.games === "object") {
+        for (const [gKey, gVal] of Object.entries(entry.games)) {
+          const slug = normalizeGameSlug(gKey || gVal?.displayName || "");
+          if (!slug) continue;
+          gamesMap[slug] = {
+            displayName: (gVal?.displayName || gKey || "").trim() || slug,
+            nextStreamNumber: Math.max(1, Math.round(clampNum(gVal?.nextStreamNumber, 1, 1, 999999))),
+          };
+        }
+      }
+      const lastBroadcastNum =
+        typeof entry?.lastBroadcastStreamNumber === "number" &&
+        Number.isFinite(entry.lastBroadcastStreamNumber) &&
+        entry.lastBroadcastStreamNumber >= 1
+          ? Math.floor(entry.lastBroadcastStreamNumber)
+          : undefined;
+      sanitizedCounters[cleanedLogin] = {
+        channelLogin: cleanedLogin,
+        displayName: (entry?.displayName || cleanedLogin).trim(),
+        nextStreamNumber: Math.max(1, Math.round(clampNum(entry?.nextStreamNumber, 1, 1, 999999))),
+        ...(typeof entry?.lastBroadcastFolder === "string" && entry.lastBroadcastFolder.trim()
+          ? { lastBroadcastFolder: entry.lastBroadcastFolder.trim() }
+          : {}),
+        ...(lastBroadcastNum !== undefined ? { lastBroadcastStreamNumber: lastBroadcastNum } : {}),
+        games: gamesMap,
+      };
+    }
+  }
+
+  const bitrateMbps = Math.round(clampNum(r.bitrateMbps, def.bitrateMbps, 2, 120) * 10) / 10;
+  const maxBitrateMbps = Math.round(
+    clampNum(r.maxBitrateMbps, Math.max(def.maxBitrateMbps, bitrateMbps), bitrateMbps, 200) * 10
+  ) / 10;
+
+  return {
+    exportPath: normalizeConfigExportPath(r.exportPath),
+    encoder: VALID_COMPOSITOR_ENCODERS.includes(r.encoder as CompositorEncoder)
+      ? (r.encoder as CompositorEncoder)
+      : def.encoder,
+    rateControl: VALID_RATE_CONTROLS.includes(r.rateControl as CompositorRateControl)
+      ? (r.rateControl as CompositorRateControl)
+      : def.rateControl,
+    bitrateMbps,
+    maxBitrateMbps,
+    cqLevel: Math.round(clampNum(r.cqLevel, def.cqLevel, 10, 42)),
+    preset: typeof r.preset === "string" && VALID_PRESETS.has(r.preset) ? r.preset : def.preset,
+    resolutionMode: VALID_RESOLUTION_MODES.includes(r.resolutionMode as CompositorResolutionMode)
+      ? (r.resolutionMode as CompositorResolutionMode)
+      : def.resolutionMode,
+    useHwDecode: typeof r.useHwDecode === "boolean" ? r.useHwDecode : def.useHwDecode,
+    useSplitFrameEncode:
+      typeof r.useSplitFrameEncode === "boolean" ? r.useSplitFrameEncode : def.useSplitFrameEncode,
+    splitEncodeMode:
+      r.splitEncodeMode === "3" ||
+      r.splitEncodeMode === "2" ||
+      r.splitEncodeMode === "forced" ||
+      r.splitEncodeMode === "auto"
+        ? (r.splitEncodeMode as CompositorSplitEncodeMode)
+        : def.splitEncodeMode || "3",
+    nvencMultipass: VALID_MULTIPASS_MODES.includes(r.nvencMultipass as CompositorMultipassMode)
+      ? (r.nvencMultipass as CompositorMultipassMode)
+      : def.nvencMultipass || "fullres",
+    nvenc10Bit:
+      typeof r.nvenc10Bit === "boolean" ? r.nvenc10Bit : def.nvenc10Bit !== false,
+    nvencLookahead: Math.round(clampNum(r.nvencLookahead, def.nvencLookahead ?? 32, 0, 32)),
+    nvencLookaheadLevel: VALID_LOOKAHEAD_LEVELS.includes(
+      r.nvencLookaheadLevel as CompositorLookaheadLevel
+    )
+      ? (r.nvencLookaheadLevel as CompositorLookaheadLevel)
+      : def.nvencLookaheadLevel || "2",
+    nvencAqStrength: Math.round(clampNum(r.nvencAqStrength, def.nvencAqStrength ?? 10, 1, 15)),
+    nvencBFrames: Math.round(clampNum(r.nvencBFrames, def.nvencBFrames ?? 2, 0, 4)),
+    nvencMaxQp: (() => {
+      const raw = typeof r.nvencMaxQp === "number" ? r.nvencMaxQp : parseFloat(String(r.nvencMaxQp));
+      if (!Number.isFinite(raw)) return def.nvencMaxQp ?? 20;
+      if (raw <= 0) return 0;
+      return Math.round(Math.max(12, Math.min(42, raw)));
+    })(),
+    fastStart: typeof r.fastStart === "boolean" ? r.fastStart : def.fastStart !== false,
+    autoComposite: typeof r.autoComposite === "boolean" ? r.autoComposite : Boolean(def.autoComposite),
+    autoDeleteInputs:
+      typeof r.autoDeleteInputs === "boolean" ? r.autoDeleteInputs : Boolean(def.autoDeleteInputs),
+    serializeWithChatRender:
+      typeof r.serializeWithChatRender === "boolean"
+        ? r.serializeWithChatRender
+        : def.serializeWithChatRender !== false,
+    maxConcurrentJobs: Math.round(clampNum(r.maxConcurrentJobs, def.maxConcurrentJobs, 1, 3)),
+    defaultLayout,
+    gameProfiles: Array.from(dedupedProfiles.values()),
+    enableYoutubeMetadata:
+      typeof r.enableYoutubeMetadata === "boolean"
+        ? r.enableYoutubeMetadata
+        : def.enableYoutubeMetadata,
+    writeMetadataSidecar:
+      typeof r.writeMetadataSidecar === "boolean"
+        ? r.writeMetadataSidecar
+        : def.writeMetadataSidecar,
+    titleTemplate:
+      typeof r.titleTemplate === "string" && r.titleTemplate.trim()
+        ? r.titleTemplate.trim()
+        : def.titleTemplate,
+    descriptionTemplate:
+      typeof r.descriptionTemplate === "string" ? r.descriptionTemplate : def.descriptionTemplate,
+    defaultTags: typeof r.defaultTags === "string" ? r.defaultTags : def.defaultTags,
+    channelCounters: sanitizedCounters,
+  };
+}
+
+export function resolveCompositorProfileForGame(
+  config: Config,
+  gameName?: string | null
+): { layout: CompositorLayoutSettings; matchedProfile?: string; isCustomProfile: boolean } {
+  const comp = sanitizeCompositorConfig(config.compositor);
+  const profiles = comp.gameProfiles;
+  const rawGame = (gameName || "").trim();
+  if (!rawGame || profiles.length === 0) {
+    return { layout: { ...comp.defaultLayout }, isCustomProfile: false };
+  }
+
+  const strippedGame = rawGame
+    .replace(/\s+Part\s+\d+$/i, "")
+    .replace(/\s*\(Part\s+\d+[^)]*\)$/i, "")
+    .trim();
+
+  const exact = profiles.find((p) => p.gameName.trim().toLowerCase() === rawGame.toLowerCase());
+  if (exact) {
+    const { gameName: matched, ...layout } = exact;
+    return { layout, matchedProfile: matched, isCustomProfile: true };
+  }
+
+  if (strippedGame && strippedGame.toLowerCase() !== rawGame.toLowerCase()) {
+    const strippedMatch = profiles.find(
+      (p) => p.gameName.trim().toLowerCase() === strippedGame.toLowerCase()
+    );
+    if (strippedMatch) {
+      const { gameName: matched, ...layout } = strippedMatch;
+      return { layout, matchedProfile: matched, isCustomProfile: true };
+    }
+  }
+
+  const targetSlug = normalizeGameSlug(rawGame);
+  if (targetSlug) {
+    const slugMatch = profiles.find((p) => normalizeGameSlug(p.gameName) === targetSlug);
+    if (slugMatch) {
+      const { gameName: matched, ...layout } = slugMatch;
+      return { layout, matchedProfile: matched, isCustomProfile: true };
+    }
+  }
+
+  return { layout: { ...comp.defaultLayout }, isCustomProfile: false };
+}
 
 export function normalizeGameSlug(name: string): string {
   return (name || "")
@@ -368,6 +739,7 @@ export async function saveConfigToDiskAtomic(config: Config): Promise<Config> {
   const normalizedConfig: Config = {
     ...config,
     savePath: normalizeConfigSavePath(config.savePath),
+    compositor: sanitizeCompositorConfig(config.compositor),
   };
   const configStr = JSON.stringify(normalizedConfig, null, 2);
   const tempFile = `${CONFIG_FILE}.tmp`;
@@ -412,6 +784,7 @@ export function loadConfigFromDisk(): Config {
           ...defaultConfig.chatRender!,
           ...(configData.chatRender || {}),
         },
+        compositor: sanitizeCompositorConfig(configData.compositor),
       };
 
       if (merged.chatRender) {
@@ -458,6 +831,7 @@ export function loadConfigFromDisk(): Config {
       merged.preStreamChatLookbackMins = Number.isFinite(rawLookbackMins)
         ? Math.max(5, Math.min(10080, rawLookbackMins))
         : 60;
+      merged.logVerbosity = normalizeLogVerbosity(merged.logVerbosity);
 
       if (
         candidate !== CONFIG_FILE ||
@@ -481,5 +855,6 @@ export function loadConfigFromDisk(): Config {
   return {
     ...defaultConfig,
     chatRender: { ...defaultConfig.chatRender! },
+    compositor: sanitizeCompositorConfig(defaultConfig.compositor),
   };
 }

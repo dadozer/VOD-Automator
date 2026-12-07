@@ -7,13 +7,14 @@ import { cleanChannel, resolveClientGameProfile } from "./utils/formatters";
 import { Sidebar, type AppTab } from "./components/Sidebar";
 import { LivestreamMonitorView } from "./components/LivestreamMonitorView";
 import { VodBrowserView } from "./components/VodBrowserView";
+import { ChatRendererView } from "./components/ChatRendererView";
+import { CompositorView } from "./components/CompositorView";
 import { SettingsView } from "./components/SettingsView";
 import { SystemLogView } from "./components/SystemLogView";
 import {
   TaskRenderModal,
   type RenderDialogState,
 } from "./components/modals/TaskRenderModal";
-import { ManualRenderModal } from "./components/modals/ManualRenderModal";
 import {
   QuickGameProfileModal,
   type QuickGameProfileModalState,
@@ -36,6 +37,7 @@ import type {
   ActiveTask,
   CaptureMode,
   Config,
+  LogVerbosity,
   RecentFolderItem,
 } from "./types";
 
@@ -45,6 +47,7 @@ export default function App() {
   const [isConfigDirty, setIsConfigDirty] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<AppTab>("dashboard");
   const [pendingTabSwitch, setPendingTabSwitch] = useState<AppTab | null>(null);
+  const [compositorInitialFolder, setCompositorInitialFolder] = useState<string | null>(null);
 
   const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
   const [saveStatusMessage, setSaveStatusMessage] = useState<{
@@ -59,21 +62,11 @@ export default function App() {
   const [isOverridingBuffer, setIsOverridingBuffer] = useState<Record<string, boolean>>({});
   const [pendingTaskActions, setPendingTaskActions] = useState<Record<string, string>>({});
   const [isDismissingCompleted, setIsDismissingCompleted] = useState<boolean>(false);
+  const [isTogglingQueuePause, setIsTogglingQueuePause] = useState<boolean>(false);
 
   // Modal states
   const [renderDialog, setRenderDialog] = useState<RenderDialogState | null>(null);
   const [isSubmittingRender, setIsSubmittingRender] = useState<boolean>(false);
-
-  const [manualRenderDialog, setManualRenderDialog] = useState<boolean>(false);
-  const [manualRenderPath, setManualRenderPath] = useState<string>("");
-  const [manualRenderWidth, setManualRenderWidth] = useState<number | string>(350);
-  const [manualRenderHeight, setManualRenderHeight] = useState<number | string>(800);
-  const [manualRenderMatchedProfile, setManualRenderMatchedProfile] = useState<string | null>(null);
-  const [isStartingManualRender, setIsStartingManualRender] = useState<boolean>(false);
-  const [manualRenderMsg, setManualRenderMsg] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
 
   const [quickGameProfileModal, setQuickGameProfileModal] =
     useState<QuickGameProfileModalState | null>(null);
@@ -183,6 +176,21 @@ export default function App() {
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     await saveConfigInternal();
+  };
+
+  const handleChangeLogVerbosity = async (verbosity: LogVerbosity) => {
+    setConfig((prev) => (prev ? { ...prev, logVerbosity: verbosity } : prev));
+    try {
+      const res = await vodApi.setLogVerbosity(verbosity);
+      setConfig((prev) => (prev ? { ...prev, logVerbosity: res.logVerbosity } : prev));
+    } catch (err: any) {
+      showToast(
+        `Failed to update log verbosity: ${err?.message || "unknown error"}`,
+        "error",
+        "System Log"
+      );
+      await refreshConfig();
+    }
   };
 
   const handleOpenFolder = async (folderPath?: string) => {
@@ -357,7 +365,11 @@ export default function App() {
             ...prev,
             activeSessions: prev.activeSessions.map((s) =>
               cleanChannel(s.channel) === cleaned
-                ? { ...s, autoRenderChat: newVal }
+                ? {
+                    ...s,
+                    autoRenderChat: newVal,
+                    ...(newVal ? {} : { autoComposite: false }),
+                  }
                 : s
             ),
           }
@@ -371,6 +383,14 @@ export default function App() {
               ...(prev.channelAutoRender || {}),
               [cleaned]: newVal,
             },
+            ...(newVal
+              ? {}
+              : {
+                  channelAutoComposite: {
+                    ...(prev.channelAutoComposite || {}),
+                    [cleaned]: false,
+                  },
+                }),
           }
         : null
     );
@@ -383,6 +403,58 @@ export default function App() {
       await refreshStatus();
     } catch (err) {
       console.error("Failed to toggle auto-render", err);
+      await refreshStatus();
+    }
+  };
+
+  const toggleAutoComposite = async (channel: string, currentVal: boolean) => {
+    const cleaned = cleanChannel(channel);
+    const newVal = !currentVal;
+
+    setStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            activeSessions: prev.activeSessions.map((s) =>
+              cleanChannel(s.channel) === cleaned
+                ? {
+                    ...s,
+                    autoComposite: newVal,
+                    ...(newVal ? { autoRenderChat: true } : {}),
+                  }
+                : s
+            ),
+          }
+        : null
+    );
+    setConfig((prev) =>
+      prev
+        ? {
+            ...prev,
+            channelAutoComposite: {
+              ...(prev.channelAutoComposite || {}),
+              [cleaned]: newVal,
+            },
+            ...(newVal
+              ? {
+                  channelAutoRender: {
+                    ...(prev.channelAutoRender || {}),
+                    [cleaned]: true,
+                  },
+                }
+              : {}),
+          }
+        : null
+    );
+
+    try {
+      const res = await vodApi.toggleSessionAutoComposite(cleaned, newVal);
+      if (res.config && !isConfigDirty) {
+        setConfig(res.config);
+      }
+      await refreshStatus();
+    } catch (err) {
+      console.error("Failed to toggle auto-composite", err);
       await refreshStatus();
     }
   };
@@ -439,7 +511,8 @@ export default function App() {
     action: SpliceActionType = "split_new_part",
     scope?: ClipScopeType,
     mins?: number,
-    leadingBufferMinutes?: number
+    leadingBufferMinutes?: number,
+    subsumeCurrentGame?: boolean
   ) => {
     setIsManualSplicing((prev) => ({ ...prev, [channel]: true }));
     try {
@@ -449,15 +522,20 @@ export default function App() {
         clipScope: scope,
         clipMinutes: mins,
         leadingBufferMinutes,
+        subsumeCurrentGame,
       });
       if (res?.success) {
-        showToast(
-          action === "await_next_game"
-            ? `Outgoing game ended for @${channel}. Recording into next game while awaiting Twitch category update.`
-            : `Manual splice initiated for @${channel}.`,
-          "success",
-          "Video Splice"
-        );
+        const toastMsg =
+          action === "prepend_previous"
+            ? res.inMemoryAbsorb
+              ? `Absorbed "${res.absorbedGameName || "previous segment"}" directly into "${res.gameName || "current game"}" for @${channel}.`
+              : `Queued "${res.absorbedGameName || "previous segment"}" to prepend seamlessly onto "${res.gameName || "current game"}" for @${channel}.`
+            : action === "await_next_game"
+            ? subsumeCurrentGame
+              ? `Current game for @${channel} will be subsumed into the next Twitch category update without splitting.`
+              : `Outgoing game ended for @${channel}. Recording into next game while awaiting Twitch category update.`
+            : `Manual splice initiated for @${channel}.`;
+        showToast(toastMsg, "success", "Video Splice");
         await refreshStatus();
       }
     } catch (err: any) {
@@ -507,7 +585,14 @@ export default function App() {
 
     if (action === "open_folder") {
       const task = status?.activeTasks.find((t) => t.id === taskId);
-      handleOpenFolder(task?.folderPath);
+      handleOpenFolder(task?.exportFolderPath || task?.folderPath);
+      return;
+    }
+
+    if (action === "open_compositor") {
+      const task = status?.activeTasks.find((t) => t.id === taskId);
+      setCompositorInitialFolder(task?.folderPath || null);
+      setActiveTab("compositor");
       return;
     }
 
@@ -569,6 +654,21 @@ export default function App() {
 
     setPendingTaskActions((prev) => ({ ...prev, [taskId]: action }));
 
+    if (action === "toggle_auto_delete") {
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              activeTasks: prev.activeTasks.map((t) =>
+                t.id === taskId && typeof t.autoDeleteInputs === "boolean"
+                  ? { ...t, autoDeleteInputs: !t.autoDeleteInputs }
+                  : t
+              ),
+            }
+          : null
+      );
+    }
+
     if (action === "dismiss" || action === "no" || action === "close") {
       setStatus((prev) =>
         prev
@@ -599,15 +699,88 @@ export default function App() {
     }
   };
 
+  const handleToggleQueuePause = async () => {
+    if (isTogglingQueuePause) return;
+    const currentlyPaused = Boolean(status?.processingQueuePaused);
+    setIsTogglingQueuePause(true);
+    try {
+      const res = currentlyPaused
+        ? await vodApi.resumeProcessingQueue()
+        : await vodApi.pauseProcessingQueue();
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              processingQueuePaused: res.processingQueuePaused,
+              queuedHeavyJobsCount: res.queuedHeavyJobsCount,
+            }
+          : prev
+      );
+      showToast(
+        res.processingQueuePaused
+          ? "Processing queue paused. Current stage will finish cleanly, and queued jobs are held."
+          : "Processing queue resumed.",
+        "info",
+        "Task Queue"
+      );
+      await refreshStatus();
+    } catch (err: any) {
+      showToast(
+        err?.message || "Failed to update processing queue pause state",
+        "error",
+        "Task Queue"
+      );
+      await refreshStatus();
+    } finally {
+      setIsTogglingQueuePause(false);
+    }
+  };
+
+  const handlePauseTask = async (taskId: string) => {
+    if (pendingTaskActions[taskId]) return;
+    setPendingTaskActions((prev) => ({ ...prev, [taskId]: "pause" }));
+    try {
+      await vodApi.pauseTask(taskId);
+      await refreshStatus();
+    } catch (err: any) {
+      showToast(err?.message || "Unable to pause task", "error", "Task Queue");
+      await refreshStatus();
+    } finally {
+      setPendingTaskActions((prev) => {
+        const copy = { ...prev };
+        delete copy[taskId];
+        return copy;
+      });
+    }
+  };
+
+  const handleResumeTask = async (taskId: string) => {
+    if (pendingTaskActions[taskId]) return;
+    setPendingTaskActions((prev) => ({ ...prev, [taskId]: "resume" }));
+    try {
+      await vodApi.resumeTask(taskId);
+      await refreshStatus();
+    } catch (err: any) {
+      showToast(err?.message || "Unable to resume task", "error", "Task Queue");
+      await refreshStatus();
+    } finally {
+      setPendingTaskActions((prev) => {
+        const copy = { ...prev };
+        delete copy[taskId];
+        return copy;
+      });
+    }
+  };
+
   const handleDismissCompletedTasks = async () => {
     if (isDismissingCompleted) return;
     const completedTasks = (status?.activeTasks || []).filter(
       (t) =>
-        t.status === "success" ||
-        (!t.actionRequired && t.status !== "running") ||
-        (t.actions &&
-          t.actions.some((a) => a.value === "dismiss") &&
-          t.status !== "running")
+        t.status !== "running" &&
+        t.status !== "paused" &&
+        (t.status === "success" ||
+          !t.actionRequired ||
+          (t.actions && t.actions.some((a) => a.value === "dismiss")))
     );
     if (completedTasks.length === 0) return;
 
@@ -771,79 +944,6 @@ export default function App() {
     }
   };
 
-  const applyManualRenderProfileForPath = async (filePath: string) => {
-    if (!filePath.trim()) {
-      setManualRenderMatchedProfile(null);
-      return;
-    }
-    try {
-      const res = await vodApi.getChatFileProfile(filePath.trim());
-      if (res && res.width && res.height) {
-        setManualRenderWidth(res.width);
-        setManualRenderHeight(res.height);
-        setManualRenderMatchedProfile(
-          res.isCustomProfile
-            ? res.matchedProfile || res.gameName || "Custom Profile"
-            : null
-        );
-      }
-    } catch {
-      setManualRenderMatchedProfile(null);
-    }
-  };
-
-  const openManualRenderModal = () => {
-    setManualRenderPath("");
-    setManualRenderWidth(config?.chatRender?.width || 350);
-    setManualRenderHeight(config?.chatRender?.height || 800);
-    setManualRenderMatchedProfile(null);
-    setManualRenderMsg(null);
-    setManualRenderDialog(true);
-    fetchRecentFolders();
-  };
-
-  const submitManualRender = async () => {
-    if (!manualRenderPath.trim()) {
-      setManualRenderMsg({
-        type: "error",
-        text: "Please enter or select a JSON file path.",
-      });
-      return;
-    }
-    setIsStartingManualRender(true);
-    setManualRenderMsg(null);
-    try {
-      const res = await vodApi.startManualRender({
-        filePath: manualRenderPath.trim(),
-        width: parseInt(String(manualRenderWidth), 10) || 350,
-        height: parseInt(String(manualRenderHeight), 10) || 800,
-      });
-      if (res?.success) {
-        setManualRenderMsg({
-          type: "success",
-          text: res.message || "Render initiated!",
-        });
-        setTimeout(() => {
-          setManualRenderDialog(false);
-          setActiveTab("dashboard");
-        }, 1200);
-      } else {
-        setManualRenderMsg({
-          type: "error",
-          text: res?.error || "Failed to start render",
-        });
-      }
-      await refreshStatus();
-    } catch (err: any) {
-      setManualRenderMsg({
-        type: "error",
-        text: err?.message || "Error triggering manual render",
-      });
-    } finally {
-      setIsStartingManualRender(false);
-    }
-  };
-
   const openRecoverFolderModal = () => {
     setRecoverFolderPath("");
     setRecoverFolderMsg(null);
@@ -937,7 +1037,15 @@ export default function App() {
         onSelectTab={handleTabSelect}
       />
 
-      <main className="ml-68 p-6 max-w-5xl mx-auto">
+      <main
+        className={`ml-68 p-6 mx-auto ${
+          activeTab === "chat_renderer"
+            ? "max-w-7xl"
+            : activeTab === "settings"
+            ? "max-w-6xl"
+            : "max-w-5xl"
+        }`}
+      >
         <AnimatePresence>
           {activeTab === "dashboard" && (
             <LivestreamMonitorView
@@ -949,7 +1057,7 @@ export default function App() {
               isManualSplicing={isManualSplicing}
               pendingTaskActions={pendingTaskActions}
               isDismissingCompleted={isDismissingCompleted}
-              onOpenManualRenderModal={openManualRenderModal}
+              isTogglingQueuePause={isTogglingQueuePause}
               onOpenFolder={handleOpenFolder}
               onAssignOrRenameChannel={handleAssignOrRenameChannel}
               onClearChannelSlot={handleClearChannelSlot}
@@ -958,8 +1066,12 @@ export default function App() {
               onForceStitch={forceStitch}
               onOverrideBuffer={handleOverrideBuffer}
               onToggleAutoRender={toggleAutoRender}
+              onToggleAutoComposite={toggleAutoComposite}
               onSetCaptureMode={setChannelCaptureMode}
               onOpenSpliceModal={(channel) => setManualSpliceChannel(channel)}
+              onToggleQueuePause={handleToggleQueuePause}
+              onPauseTask={handlePauseTask}
+              onResumeTask={handleResumeTask}
               onTaskAction={handleTaskAction}
               onConfirmCancelRender={(task) => setCancelRenderConfirmTask(task)}
               onDismissCompletedTasks={handleDismissCompletedTasks}
@@ -980,6 +1092,48 @@ export default function App() {
             />
           )}
 
+          {activeTab === "chat_renderer" && (
+            <ChatRendererView
+              config={config}
+              status={status}
+              pendingTaskActions={pendingTaskActions}
+              isDismissingCompleted={isDismissingCompleted}
+              isTogglingQueuePause={isTogglingQueuePause}
+              onOpenFolder={handleOpenFolder}
+              onToggleQueuePause={handleToggleQueuePause}
+              onPauseTask={handlePauseTask}
+              onResumeTask={handleResumeTask}
+              onTaskAction={handleTaskAction}
+              onConfirmCancelRender={(task) => setCancelRenderConfirmTask(task)}
+              onDismissCompletedTasks={handleDismissCompletedTasks}
+              onRefreshStatus={refreshStatus}
+              onRefreshConfig={refreshConfig}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === "compositor" && (
+            <CompositorView
+              config={config}
+              status={status}
+              initialFolderFilter={compositorInitialFolder}
+              pendingTaskActions={pendingTaskActions}
+              isDismissingCompleted={isDismissingCompleted}
+              isTogglingQueuePause={isTogglingQueuePause}
+              onClearInitialFolderFilter={() => setCompositorInitialFolder(null)}
+              onOpenFolder={handleOpenFolder}
+              onToggleQueuePause={handleToggleQueuePause}
+              onPauseTask={handlePauseTask}
+              onResumeTask={handleResumeTask}
+              onTaskAction={handleTaskAction}
+              onConfirmCancelRender={(task) => setCancelRenderConfirmTask(task)}
+              onDismissCompletedTasks={handleDismissCompletedTasks}
+              onRefreshStatus={refreshStatus}
+              onRefreshConfig={refreshConfig}
+              onShowToast={showToast}
+            />
+          )}
+
           {activeTab === "settings" && (
             <SettingsView
               config={config}
@@ -994,14 +1148,18 @@ export default function App() {
               onDiscardChanges={() => refreshConfig()}
               onOpenFolder={handleOpenFolder}
               onOpenRecoverFolderModal={openRecoverFolderModal}
-              onOpenManualRenderModal={openManualRenderModal}
+              onOpenChatRendererTab={() => handleTabSelect("chat_renderer")}
               onRequestReboot={() => setShowRebootConfirm(true)}
               onShowToast={showToast}
             />
           )}
 
           {activeTab === "logs" && (
-            <SystemLogView logs={status?.logs || []} />
+            <SystemLogView
+              logs={status?.logs || []}
+              logVerbosity={config?.logVerbosity || "minimal"}
+              onChangeLogVerbosity={handleChangeLogVerbosity}
+            />
           )}
         </AnimatePresence>
 
@@ -1014,28 +1172,6 @@ export default function App() {
           onChange={setRenderDialog}
           onClose={() => setRenderDialog(null)}
           onSubmit={submitRenderChat}
-        />
-
-        <ManualRenderModal
-          isOpen={manualRenderDialog}
-          recentFolders={recentFolders}
-          filePath={manualRenderPath}
-          width={manualRenderWidth}
-          height={manualRenderHeight}
-          defaultWidth={defaultRenderW}
-          defaultHeight={defaultRenderH}
-          matchedProfile={manualRenderMatchedProfile}
-          isStarting={isStartingManualRender}
-          statusMsg={manualRenderMsg}
-          onChangePath={(path) => {
-            setManualRenderPath(path);
-            setManualRenderMsg(null);
-          }}
-          onBlurOrSelectPath={applyManualRenderProfileForPath}
-          onChangeWidth={setManualRenderWidth}
-          onChangeHeight={setManualRenderHeight}
-          onClose={() => setManualRenderDialog(false)}
-          onSubmit={submitManualRender}
         />
 
         <QuickGameProfileModal
@@ -1066,9 +1202,9 @@ export default function App() {
           activeSession={spliceActiveSession}
           config={config}
           onClose={() => setManualSpliceChannel(null)}
-          onExecute={(ch, act, sc, mins, leadMins) => {
+          onExecute={(ch, act, sc, mins, leadMins, subsume) => {
             setManualSpliceChannel(null);
-            executeManualSplice(ch, act, sc, mins, leadMins);
+            executeManualSplice(ch, act, sc, mins, leadMins, subsume);
           }}
         />
 

@@ -371,6 +371,47 @@ export async function fetchTwitchBadgesFromMap(
   return result;
 }
 
+export function filterEmbeddedEntriesWithBytes(entries: any): any[] {
+  if (!Array.isArray(entries)) return [];
+  return entries.filter((item: any) => {
+    if (!item || typeof item !== "object") return false;
+    if (typeof item.data === "string" && item.data.trim().length > 0) return true;
+    if (typeof item.bytes === "string" && item.bytes.trim().length > 0) return true;
+    return false;
+  });
+}
+
+export function filterEmbeddedBadgesWithBytes(badges: any): any[] {
+  if (!Array.isArray(badges)) return [];
+  return badges.filter((badge: any) => {
+    if (!badge || typeof badge !== "object" || !badge.versions || typeof badge.versions !== "object") {
+      return false;
+    }
+    return Object.values(badge.versions).some(
+      (v: any) => v && typeof v === "object" && typeof v.bytes === "string" && v.bytes.trim().length > 0
+    );
+  });
+}
+
+export function sanitizeEmbeddedData(embeddedData: any): {
+  thirdParty: any[];
+  firstParty: any[];
+  twitchBadges: any[];
+} | undefined {
+  if (!embeddedData || typeof embeddedData !== "object") return undefined;
+  const thirdParty = filterEmbeddedEntriesWithBytes(embeddedData.thirdParty);
+  const firstParty = filterEmbeddedEntriesWithBytes(embeddedData.firstParty);
+  const twitchBadges = filterEmbeddedBadgesWithBytes(embeddedData.twitchBadges);
+  if (thirdParty.length === 0 && firstParty.length === 0 && twitchBadges.length === 0) {
+    return undefined;
+  }
+  return {
+    thirdParty,
+    firstParty,
+    twitchBadges,
+  };
+}
+
 export async function populateEmbeddedDataForChat(
   chatData: any,
   channelLogin?: string,
@@ -388,12 +429,20 @@ export async function populateEmbeddedDataForChat(
     fetchTwitchBadgesFromMap(login, id, badgeMap)
   ]);
 
-  const existingThirdParty = chatData.embeddedData?.thirdParty || chatData.emotes || [];
-  chatData.embeddedData = {
-    thirdParty: existingThirdParty,
+  // Strip legacy top-level emotes stubs and retain only embeddedData entries that carry real Base64 image bytes
+  if ("emotes" in chatData) {
+    delete chatData.emotes;
+  }
+  const sanitized = sanitizeEmbeddedData({
+    thirdParty: chatData.embeddedData?.thirdParty,
     firstParty,
-    twitchBadges
-  };
+    twitchBadges,
+  });
+  if (sanitized) {
+    chatData.embeddedData = sanitized;
+  } else {
+    delete chatData.embeddedData;
+  }
 }
 
 export async function fetchThirdPartyEmotes(twitchId: string): Promise<ThirdPartyEmote[]> {

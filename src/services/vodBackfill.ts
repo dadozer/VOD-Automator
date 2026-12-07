@@ -8,6 +8,9 @@ import {
   state,
   addLog,
   updateTask,
+  initPipelineTask,
+  updatePipelineStage,
+  resolveAutoPipelineFlags,
   removeTask,
   cleanChannelName,
   PROJECT_ROOT,
@@ -280,13 +283,17 @@ export async function backfillVod(
     mode?: "full" | "current_game";
     startOffsetSec?: number;
     endOffsetSec?: number;
+    waitForVodEndOffsetSec?: number;
     gameName?: string;
     outputSuffix?: string;
     isResumptionBackfill?: boolean;
     chapters?: any[];
+    enableSeamlessMerge?: boolean;
   }
 ): Promise<void> {
-  const taskId = `backfill_${streamId}`;
+  const taskId = options?.isResumptionBackfill
+    ? `backfill_${streamId}_resume_${Date.now()}`
+    : `backfill_${streamId}`;
   updateTask(taskId, "VOD Backfill", "Looking for VOD...");
 
   try {
@@ -358,19 +365,144 @@ export async function backfillVod(
     const vodId = targetVod.id;
     updateTask(taskId, "VOD Backfill", `Found VOD ${vodId}. Fetching playlist...`);
 
+    // On resumption backfills, clear any prior vod_* segment state and leftover vod_seq_*.ts
+    // so a 2nd backfill in the same session folder downloads a clean, complete range.
+    if (options?.isResumptionBackfill) {
+      const activeSess = state.activeDownloadSessions[channelLogin];
+      if (activeSess?.downloadedSegments) {
+        for (const key of Array.from(activeSess.downloadedSegments)) {
+          if (typeof key === "string" && key.startsWith("vod_")) {
+            activeSess.downloadedSegments.delete(key);
+          }
+        }
+      }
+      try {
+        if (fs.existsSync(folderPath)) {
+          const entries = await fs.promises.readdir(folderPath, { withFileTypes: true });
+          for (const entry of entries) {
+            if (entry.isFile() && entry.name.startsWith("vod_seq_") && entry.name.endsWith(".ts")) {
+              await fs.promises.unlink(path.join(folderPath, entry.name)).catch(() => {});
+            }
+          }
+        }
+      } catch {}
+    }
+
     const mediaPlaylistUrl = await getSourceMediaPlaylistUrl({
       vodId,
       isLive: false,
     });
 
-    const mediaResponse = await requestWithBackoff(() => twitchAxios.get(mediaPlaylistUrl), {
-      description: `VOD media playlist for ${vodId}`,
-    });
-    const mediaParser = new Parser();
-    mediaParser.push(mediaResponse.data);
-    mediaParser.end();
+    const fetchParsedVodPlaylist = async () => {
+      const resp = await requestWithBackoff(() => twitchAxios.get(mediaPlaylistUrl), {
+        description: `VOD media playlist for ${vodId}`,
+      });
+      const p = new Parser();
+      p.push(resp.data);
+      p.end();
+      return { resp, parser: p, segs: p.manifest.segments || [] };
+    };
 
-    const segments = mediaParser.manifest.segments;
+    let { resp: mediaResponse, parser: mediaParser, segs: segments } = await fetchParsedVodPlaylist();
+
+    // For seamless late-join backfills, target an end offset ~25s past the live recording's join point
+    // so the live VOD contains overlapping keyframes to fingerprint and trim losslessly onto live chunk #1.
+    let effectiveWaitForVodEndOffsetSec = options?.waitForVodEndOffsetSec;
+    let effectiveEndOffsetSec = options?.endOffsetSec;
+    const liveSessForSeamless = state.activeDownloadSessions[channelLogin];
+    if (
+      options?.enableSeamlessMerge &&
+      liveSessForSeamless &&
+      !(liveSessForSeamless as any).isStopped
+    ) {
+      // Wait briefly (up to 6s) if the very first live segment hasn't anchored initialJoinOffsetSec yet
+      for (let w = 0; w < 6 && !liveSessForSeamless.initialTimelineAnchored; w++) {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      const joinOffsetSec =
+        liveSessForSeamless.initialJoinOffsetSec ??
+        Math.max(
+          0,
+          Math.floor(
+            (Date.now() -
+              (liveSessForSeamless.streamCreatedAtMs ||
+                liveSessForSeamless.videoStartTimeMs ||
+                Date.now())) /
+              1000
+          )
+        );
+      if (effectiveWaitForVodEndOffsetSec === undefined) {
+        effectiveWaitForVodEndOffsetSec = joinOffsetSec + 18;
+      }
+      if (effectiveEndOffsetSec === undefined) {
+        effectiveEndOffsetSec = joinOffsetSec + 25;
+      }
+      addLog(
+        `[Backfill] Seamless late-join enabled for @${channelLogin}: targeting live VOD overlap through ${formatVodTimestamp(
+          effectiveEndOffsetSec
+        )} (live join @ ${formatVodTimestamp(joinOffsetSec)}).`
+      );
+    }
+
+    // If Twitch's live VOD playlist hasn't published up to effectiveWaitForVodEndOffsetSec yet,
+    // poll every 10s (up to 120s max) strictly while the broadcast remains actively online.
+    if (effectiveWaitForVodEndOffsetSec && effectiveWaitForVodEndOffsetSec > 0) {
+      let totalVodDurSec = segments.reduce((acc: number, s: any) => acc + (s.duration || 2.0), 0);
+      if (totalVodDurSec < effectiveWaitForVodEndOffsetSec - 2) {
+        addLog(
+          `[Backfill] Waiting for Twitch live VOD edge (${formatVodTimestamp(
+            totalVodDurSec
+          )}) to catch up past ${formatVodTimestamp(effectiveWaitForVodEndOffsetSec)} before downloading...`
+        );
+        const maxWaitAttempts = 12; // 12 * 10s = 120s
+        for (let attempt = 1; attempt <= maxWaitAttempts; attempt++) {
+          if (!state.activeTasks[taskId]) {
+            addLog(`[Backfill] Cancelled while waiting for VOD edge.`);
+            return;
+          }
+          const activeSessCheck = state.activeDownloadSessions[channelLogin];
+          if (
+            (options?.enableSeamlessMerge || options?.isResumptionBackfill) &&
+            (!activeSessCheck ||
+              (activeSessCheck as any).isStopped ||
+              (activeSessCheck.missingCount || 0) > 0)
+          ) {
+            addLog(
+              `[Backfill] Broadcast went offline while waiting for live VOD edge; stopping wait to avoid post-stream muted VOD.`
+            );
+            break;
+          }
+          updateTask(
+            taskId,
+            "VOD Backfill",
+            `Waiting for Twitch VOD edge (${formatVodTimestamp(
+              totalVodDurSec
+            )} / ${formatVodTimestamp(effectiveWaitForVodEndOffsetSec)})...`
+          );
+          await new Promise((r) => setTimeout(r, 10_000));
+          if (!state.activeTasks[taskId]) {
+            addLog(`[Backfill] Cancelled while waiting for VOD edge.`);
+            return;
+          }
+          try {
+            const refreshed = await fetchParsedVodPlaylist();
+            mediaResponse = refreshed.resp;
+            mediaParser = refreshed.parser;
+            segments = refreshed.segs;
+            totalVodDurSec = segments.reduce((acc: number, s: any) => acc + (s.duration || 2.0), 0);
+            if (totalVodDurSec >= effectiveWaitForVodEndOffsetSec - 2) {
+              addLog(
+                `[Backfill] Twitch live VOD edge caught up (${formatVodTimestamp(
+                  totalVodDurSec
+                )}). Starting VOD download...`
+              );
+              break;
+            }
+          } catch {}
+        }
+      }
+    }
+
     const baseUrl = mediaPlaylistUrl.substring(0, mediaPlaylistUrl.lastIndexOf("/") + 1);
 
     addLog(`[Backfill] Found ${segments.length} total segments in VOD.`);
@@ -391,12 +523,12 @@ export async function backfillVod(
     }
 
     let endIdx = segments.length;
-    if (options?.endOffsetSec && options.endOffsetSec > 0) {
+    if (effectiveEndOffsetSec && effectiveEndOffsetSec > 0) {
       let endAccSec = 0;
       for (let idx = 0; idx < segments.length; idx++) {
         const segDur = segments[idx].duration || 2.0;
         endAccSec += segDur;
-        if (endAccSec >= options.endOffsetSec) {
+        if (endAccSec >= effectiveEndOffsetSec) {
           endIdx = Math.min(segments.length, idx + 1);
           break;
         }
@@ -538,18 +670,29 @@ export async function backfillVod(
 
     // Immediately dispatch typed VodBackfillStitchJob onto the compilation pipeline
     const stitchTaskId = `stitch_vod_${vodId}_${Date.now()}`;
-    updateTask(
-      stitchTaskId,
-      `Stitching VOD (${options?.gameName || "Backfill"})`,
-      "Stitching VOD segments into standalone video...",
-      "running",
-      false,
-      undefined
-    );
     const sessionCaptureMode: CaptureMode =
       state.activeDownloadSessions[channelLogin]?.captureMode ||
       state.config.channelCaptureModes?.[cleanChannelName(channelLogin)] ||
       "both";
+    const { autoRender, autoComposite } = resolveAutoPipelineFlags({
+      channelLogin,
+      folderPath,
+      captureMode: sessionCaptureMode,
+    });
+    const vodCardTitle = options?.gameName ? `${options.gameName} (VOD Backfill)` : "VOD Backfill";
+    initPipelineTask(stitchTaskId, {
+      name: vodCardTitle,
+      channelLogin,
+      folderPath,
+      gameName: options?.gameName,
+      captureMode: sessionCaptureMode,
+      includeChatRender: autoRender,
+      includeComposite: autoComposite,
+      initialRemuxDetail: "Stitching VOD segments...",
+    });
+
+    const actualVodStartOffsetSec =
+      startIdx > 0 ? parseFloat(accumulatedSec.toFixed(3)) : 0;
 
     enqueueCompilationJob({
       kind: "vod_backfill",
@@ -559,31 +702,43 @@ export async function backfillVod(
       channelLogin,
       vodId,
       vodMode: options?.mode,
-      vodStartOffsetSec: options?.startOffsetSec,
+      vodStartOffsetSec: actualVodStartOffsetSec,
+      requestedVodStartOffsetSec: options?.startOffsetSec,
+      vodEndOffsetSec: effectiveEndOffsetSec,
       vodAvgSegmentDuration: avgVodSegDur,
+      isResumptionBackfill: options?.isResumptionBackfill,
       gameName: options?.gameName,
       outputSuffix: options?.outputSuffix,
       chatFilePath: state.activeDownloadSessions[channelLogin]?.chatFilePath,
       captureMode: sessionCaptureMode,
+      enableSeamlessLateJoin: Boolean(options?.enableSeamlessMerge),
+      chapters: options?.chapters,
     })
       .then(() => {
-        updateTask(
-          stitchTaskId,
-          `VOD Backfill Complete (${options?.gameName || "Backfill"})`,
-          "Saved standalone VOD video.",
-          "success",
-          false,
-          [
-            ...(sessionCaptureMode !== "video_only"
-              ? [{ label: "Render Chat", value: "render_chat" }]
-              : []),
-            { label: "Open Folder", value: "open_folder" },
-            { label: "Close", value: "dismiss" },
-          ]
+        const currentTask = state.activeTasks[stitchTaskId];
+        const renderStage = currentTask?.pipelineStages?.find((s) => s.key === "chat_render");
+        const renderTookOver = Boolean(
+          currentTask?.activeRenderTaskId ||
+            renderStage?.status === "running" ||
+            renderStage?.status === "success"
         );
-        if (state.activeTasks[stitchTaskId]) {
-          state.activeTasks[stitchTaskId].folderPath = folderPath;
-          state.activeTasks[stitchTaskId].channelLogin = channelLogin;
+        if (!renderTookOver && currentTask) {
+          updatePipelineStage(
+            stitchTaskId,
+            "remux",
+            { status: "success", percent: 100 },
+            {
+              status: "success",
+              actionRequired: false,
+              removePendingStagesAfter: "remux",
+              actions: [
+                ...(sessionCaptureMode !== "video_only"
+                  ? [{ label: "Render Chat", value: "render_chat" }]
+                  : []),
+                { label: "Open Folder", value: "open_folder" },
+              ],
+            }
+          );
         }
         addLog(
           `[Backfill] Successfully stitched standalone VOD video for ${options?.gameName || "VOD"}.`
@@ -591,9 +746,22 @@ export async function backfillVod(
       })
       .catch((err) => {
         addLog(`[Backfill] Error stitching VOD: ${err.message}`);
-        updateTask(stitchTaskId, "Stitching VOD Video", `Failed: ${err.message}`, "error", true, [
-          { label: "Close", value: "dismiss" },
-        ]);
+        if (state.activeTasks[stitchTaskId]?.pipelineStages) {
+          updatePipelineStage(
+            stitchTaskId,
+            "remux",
+            { status: "error", detail: err.message, percent: null },
+            {
+              status: "error",
+              actionRequired: true,
+              actions: [{ label: "Open Folder", value: "open_folder" }],
+            }
+          );
+        } else {
+          updateTask(stitchTaskId, "Stitching VOD Video", `Failed: ${err.message}`, "error", true, [
+            { label: "Close", value: "dismiss" },
+          ]);
+        }
       });
   } catch (err: any) {
     addLog(`[Backfill] Error: ${err.message}`);

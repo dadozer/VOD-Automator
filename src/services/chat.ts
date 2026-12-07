@@ -1,20 +1,24 @@
 import fs from "fs";
 import path from "path";
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import WebSocket from "ws";
-import { state, addLog, updateTask, removeTask, resolveTdPath, getChatRenderDimensionsForGame, getChatRenderDimensionsForChatFile, cleanChannelName } from "./state";
-import { emitSessionsDelta } from "./eventBus";
+import { state, addLog, getLogVerbosity, updateTask, updatePipelineStage, removeTask, resolveTdPath, getChatRenderDimensionsForGame, getChatRenderDimensionsForChatFile, cleanChannelName, formatLocalDateYYYYMMDD } from "./state";
+import { emitSessionsDelta, emitTasksDelta } from "./eventBus";
+import { forceKillProcessTree, probeCliIpcControlSupport } from "./processControl";
+import { refreshPowerGuard } from "./powerGuard";
 import { attachHermesOverlayClient, refreshLiveChatAuth } from "./hermesClient";
 import { postTwitchGql, fetchRecentVods } from "./twitch";
 import {
-  fetchThirdPartyEmotes,
   extractUsedEmotesAndBadgesFromComments,
   fetchFirstPartyEmotesFromMap,
   fetchTwitchBadgesFromMap,
-  populateEmbeddedDataForChat
+  populateEmbeddedDataForChat,
+  filterEmbeddedEntriesWithBytes,
+  filterEmbeddedBadgesWithBytes,
+  sanitizeEmbeddedData,
 } from "./emotes";
 import { ensureFfmpeg, getVideoDurationSeconds, checkVideoIsHevc } from "./ffmpeg";
-import { isSessionHevcOrFmp4FromManifest } from "./sessionManifest";
+import { isSessionHevcOrFmp4FromManifest, estimateFolderRenderDriftFromSegments } from "./sessionManifest";
 import {
   getEventsSidecarPath,
   getCommentsJournalPath,
@@ -33,11 +37,21 @@ import {
   readCommentsFromJournal,
   normalizeTwitchDownloaderSchema,
   writeJsonAtomic,
-  sealMasterChatFileFromJournal
+  sealMasterChatFileFromJournal,
+  getEffectiveRenderSyncOffsetSec
 } from "./chatCompiler";
 import { fetchPreStreamSnapshot, isFrameZeroSeededComment } from "./preStreamChat";
+import {
+  registerChatRenderCoordinator,
+  isCompositorBlockingChatRender,
+  notifyHeavyJobIdle,
+  dispatchAutoCompositeForRenderedSegment,
+  isProcessingQueuePaused,
+  setProcessingQueuePaused,
+} from "./heavyJobCoordinator";
 
-import type { ChatBroadcastEvent } from "../types";
+import { buildChatRenderCliArgs, resolveRenderOutputFormat } from "./chatRenderArgs";
+import type { ChatBroadcastEvent, ChatRenderConfig } from "../types";
 
 export {
   getEventsSidecarPath,
@@ -259,19 +273,7 @@ export function buildFragments(message: string, emotesTag: string) {
       const vodId = latestVod.id;
       const videoLength = latestVod.lengthSeconds || 0;
       if (!isBackfill) {
-        updateTask(taskId, "Downloading VOD Chat", `Found VOD ID: ${vodId}. Fetching emotes...`, "running", true, [{ label: "Cancel", value: "cancel" }]);
-      }
-
-      // 2. Fetch 3rd Party Emotes
-      let thirdPartyEmotes: any[] = [];
-      try {
-        thirdPartyEmotes = await fetchThirdPartyEmotes(twitchId);
-      } catch (e) {
-        addLog(`[Chat] Non-fatal error fetching some 3rd party emotes.`);
-      }
-
-      if (!isBackfill) {
-        updateTask(taskId, "Downloading VOD Chat", `Fetched ${thirdPartyEmotes.length} emotes. Starting message download...`, "running", true, [{ label: "Cancel", value: "cancel" }]);
+        updateTask(taskId, "Downloading VOD Chat", `Found VOD ID: ${vodId}. Starting message download...`, "running", true, [{ label: "Cancel", value: "cancel" }]);
       }
 
       // 3. Fetch Chat Messages
@@ -282,6 +284,7 @@ export function buildFragments(message: string, emotesTag: string) {
       let contentOffset = startOffset || 0.0;
       let pageCount = 0;
       let emptyOffsetJumps = 0;
+      let stalledPages = 0;
       let consecutiveNetworkErrors = 0;
       let useCursor = true;
       let commentsWritten = initialCommentsWritten || 0;
@@ -402,14 +405,20 @@ export function buildFragments(message: string, emotesTag: string) {
         }
 
         const edges = videoNode.comments.edges;
+        const effectiveUpperOffset =
+          maxOffset !== undefined
+            ? maxOffset
+            : videoLength > 0
+            ? videoLength - 10
+            : 0;
         
         if (edges.length === 0) {
-          if (videoLength > 0 && contentOffset < videoLength - 10) {
+          if (effectiveUpperOffset > 0 && contentOffset < effectiveUpperOffset) {
             contentOffset += 10;
             cursor = "";
             emptyOffsetJumps++;
-            if (emptyOffsetJumps > 500) {
-              addLog(`[Chat] Too many empty jumps. Ending chat download.`);
+            if (emptyOffsetJumps > 500 || (maxOffset !== undefined && emptyOffsetJumps >= 5)) {
+              addLog(`[Chat] Reached end of available VOD chat index at offset ${contentOffset}s. Ending chat download.`);
               break;
             }
             continue;
@@ -419,6 +428,8 @@ export function buildFragments(message: string, emotesTag: string) {
         }
         
         emptyOffsetJumps = 0;
+        const requestedOffset = contentOffset;
+        let maxPageOffset = -Infinity;
         let newMessagesCount = 0;
 
         let reachedMaxOffset = false;
@@ -427,6 +438,9 @@ export function buildFragments(message: string, emotesTag: string) {
           const node = edge.node;
           cursor = edge.cursor;
           contentOffset = node.contentOffsetSeconds;
+          if (node.contentOffsetSeconds > maxPageOffset) {
+            maxPageOffset = node.contentOffsetSeconds;
+          }
 
           if (maxOffset !== undefined && node.contentOffsetSeconds > maxOffset) {
             reachedMaxOffset = true;
@@ -494,24 +508,45 @@ export function buildFragments(message: string, emotesTag: string) {
           break;
         }
 
-        if (newMessagesCount === 0 && !useCursor) {
-           contentOffset = Math.floor(contentOffset) + 1;
-        }
-
         const hasNextPage = videoNode.comments.pageInfo.hasNextPage;
-        if (!hasNextPage) {
-          if (videoLength > 0 && contentOffset < videoLength - 10) {
-            contentOffset = Math.floor(contentOffset) + 1;
-            cursor = "";
-          } else {
+        const didStallAtTail = newMessagesCount === 0 && maxPageOffset <= requestedOffset;
+
+        if (didStallAtTail && (!hasNextPage || !useCursor)) {
+          stalledPages++;
+          if (stalledPages >= 3) {
+            addLog(`[Chat] VOD chat index paused at offset ${Math.round(maxPageOffset)}s (no newer indexed comments yet). Ending pagination cleanly.`);
             break;
+          }
+          const nextProbeOffset = Math.max(Math.floor(requestedOffset), Math.floor(maxPageOffset)) + 10;
+          if (maxOffset !== undefined && nextProbeOffset > maxOffset) {
+            addLog(`[Chat Backfill] Reached current VOD chat index edge at ${Math.round(maxPageOffset)}s (target upper bound: ${Math.round(maxOffset)}s).`);
+            break;
+          }
+          contentOffset = nextProbeOffset;
+          cursor = "";
+        } else {
+          if (newMessagesCount > 0 || maxPageOffset > requestedOffset) {
+            stalledPages = 0;
+          }
+          if (newMessagesCount === 0 && !useCursor) {
+            contentOffset = Math.max(Math.floor(requestedOffset), Math.floor(contentOffset)) + 1;
+          }
+          if (!hasNextPage) {
+            if (effectiveUpperOffset > 0 && contentOffset < effectiveUpperOffset) {
+              contentOffset = Math.max(Math.floor(requestedOffset), Math.floor(contentOffset)) + 1;
+              cursor = "";
+            } else {
+              break;
+            }
           }
         }
 
         pageCount++;
         if (pageCount % 50 === 0) {
-          addLog(`[Chat] Downloaded ${commentsWritten} messages (Offset: ${contentOffset}s)`);
-          if (!isBackfill) {
+          if (isBackfill) {
+            addLog(`[Chat Backfill] Fetched ${backfillComments.length} new message(s) so far (Offset: ${contentOffset}s)`);
+          } else {
+            addLog(`[Chat] Downloaded ${commentsWritten} messages (Offset: ${contentOffset}s)`);
             updateTask(taskId, "Downloading VOD Chat", `Downloaded ${commentsWritten} messages so far...`, "running", true, [{ label: "Cancel", value: "cancel" }]);
           }
         }
@@ -520,8 +555,10 @@ export function buildFragments(message: string, emotesTag: string) {
 
       if (!isBackfill) {
         updateTask(taskId, "Downloading VOD Chat", `Downloaded ${commentsWritten} total messages. Embedding emotes & badges...`);
+        addLog(`[Chat] Finished downloading ${commentsWritten} messages.`);
+      } else {
+        addLog(`[Chat Backfill] Finished fetching ${backfillComments.length} new message(s) from VOD.`);
       }
-      addLog(`[Chat] Finished downloading ${commentsWritten} messages.`);
 
       if (isBackfill) {
         return { backfillComments, commentsWritten, processedIds, videoLength, vodUsedEmotes, vodUsedBadges };
@@ -564,12 +601,17 @@ export function buildFragments(message: string, emotesTag: string) {
         fetchTwitchBadgesFromMap(channelLogin, twitchId, vodUsedBadges)
       ]);
 
-      // 4. Construct Final JSON
-      chatStream?.write('],"embeddedData":' + JSON.stringify({
-        thirdParty: thirdPartyEmotes,
+      // 4. Construct Final JSON (only emit embeddedData when real Base64 image bytes are present)
+      const vodEmbeddedData = sanitizeEmbeddedData({
+        thirdParty: [],
         firstParty: firstPartyEmotes,
-        twitchBadges
-      }) + '}');
+        twitchBadges,
+      });
+      if (vodEmbeddedData) {
+        chatStream?.write('],"embeddedData":' + JSON.stringify(vodEmbeddedData) + '}');
+      } else {
+        chatStream?.write(']}');
+      }
       
       chatStream?.end();
       addLog(`[Chat] Successfully saved vod_chat.json to ${folderPath} (${commentsWritten} messages)`);
@@ -650,14 +692,7 @@ export function buildFragments(message: string, emotesTag: string) {
         ? endOffsetSec
         : Math.max(sliceStart + 1, vodTotalLengthSec || sliceStart + 1);
 
-    let thirdPartyEmotes: any[] = preloadedThirdPartyEmotes || [];
-    if (!preloadedThirdPartyEmotes && twitchIdStr && twitchIdStr !== "0") {
-      try {
-        thirdPartyEmotes = await fetchThirdPartyEmotes(twitchIdStr);
-      } catch {
-        addLog(`[VOD Browser Chat] Non-fatal error fetching 3rd-party emotes for @${channelLogin}.`);
-      }
-    }
+    const thirdPartyEmotes: any[] = filterEmbeddedEntriesWithBytes(preloadedThirdPartyEmotes);
 
     const sliceComments: any[] = [];
     const processedIds = new Set<string>();
@@ -668,6 +703,7 @@ export function buildFragments(message: string, emotesTag: string) {
     let contentOffset = Math.floor(sliceStart);
     let pageCount = 0;
     let emptyOffsetJumps = 0;
+    let stalledPages = 0;
     let consecutiveNetworkErrors = 0;
     let useCursor = true;
 
@@ -754,6 +790,8 @@ export function buildFragments(message: string, emotesTag: string) {
       }
 
       emptyOffsetJumps = 0;
+      const requestedOffset = contentOffset;
+      let maxPageOffset = -Infinity;
       let newMessagesCount = 0;
       let reachedUpperBound = false;
 
@@ -761,6 +799,9 @@ export function buildFragments(message: string, emotesTag: string) {
         const node = edge.node;
         cursor = edge.cursor;
         contentOffset = node.contentOffsetSeconds;
+        if (node.contentOffsetSeconds > maxPageOffset) {
+          maxPageOffset = node.contentOffsetSeconds;
+        }
 
         if (node.contentOffsetSeconds > sliceEnd) {
           reachedUpperBound = true;
@@ -837,17 +878,34 @@ export function buildFragments(message: string, emotesTag: string) {
         break;
       }
 
-      if (newMessagesCount === 0 && !useCursor) {
-        contentOffset = Math.floor(contentOffset) + 1;
-      }
-
       const hasNextPage = videoNode.comments.pageInfo?.hasNextPage;
-      if (!hasNextPage) {
-        if (contentOffset < sliceEnd - 10) {
-          contentOffset = Math.floor(contentOffset) + 1;
-          cursor = "";
-        } else {
+      const didStallAtTail = newMessagesCount === 0 && maxPageOffset <= requestedOffset;
+
+      if (didStallAtTail && (!hasNextPage || !useCursor)) {
+        stalledPages++;
+        if (stalledPages >= 3) {
           break;
+        }
+        const nextProbe = Math.max(Math.floor(requestedOffset), Math.floor(maxPageOffset)) + 10;
+        if (nextProbe > sliceEnd) {
+          break;
+        }
+        contentOffset = nextProbe;
+        cursor = "";
+      } else {
+        if (newMessagesCount > 0 || maxPageOffset > requestedOffset) {
+          stalledPages = 0;
+        }
+        if (newMessagesCount === 0 && !useCursor) {
+          contentOffset = Math.max(Math.floor(requestedOffset), Math.floor(contentOffset)) + 1;
+        }
+        if (!hasNextPage) {
+          if (contentOffset < sliceEnd - 10) {
+            contentOffset = Math.max(Math.floor(requestedOffset), Math.floor(contentOffset)) + 1;
+            cursor = "";
+          } else {
+            break;
+          }
         }
       }
 
@@ -877,7 +935,6 @@ export function buildFragments(message: string, emotesTag: string) {
       {
         comments: sliceComments,
         events: [],
-        ...(thirdPartyEmotes.length > 0 ? { emotes: thirdPartyEmotes } : {}),
       },
       {
         channelLogin,
@@ -958,7 +1015,18 @@ export function buildFragments(message: string, emotesTag: string) {
           parsed.events = mergedEvents;
           needsResave = true;
         }
-        if (!parsed.embeddedData) needsResave = true;
+        const hasDatalessEmbedded =
+          Array.isArray(parsed.emotes) ||
+          (Array.isArray(parsed.embeddedData?.thirdParty) &&
+            parsed.embeddedData.thirdParty.length !==
+              filterEmbeddedEntriesWithBytes(parsed.embeddedData.thirdParty).length) ||
+          (Array.isArray(parsed.embeddedData?.firstParty) &&
+            parsed.embeddedData.firstParty.length !==
+              filterEmbeddedEntriesWithBytes(parsed.embeddedData.firstParty).length) ||
+          (parsed.embeddedData !== undefined &&
+            parsed.embeddedData !== null &&
+            !sanitizeEmbeddedData(parsed.embeddedData));
+        if (hasDatalessEmbedded) needsResave = true;
 
         if (needsResave) {
           const normalized = normalizeTwitchDownloaderSchema(parsed);
@@ -986,8 +1054,8 @@ export function buildFragments(message: string, emotesTag: string) {
   }
 
   /**
-   * Pre-flight sanitizer for chat JSON files before passing to TwitchDownloaderCLI.
-   * Strictly enforces .NET System.Int32 streamer.id and required metadata headers.
+   * Pre-flight sanitizer for chat JSON files before passing to ChatRenderCLI / TwitchDownloaderCLI.
+   * Strictly enforces .NET System.Int32 streamer.id, normalized events, and strips dataless embeddedData stubs.
    */
   export async function sanitizeChatJsonForRendering(filePath: string): Promise<void> {
     if (!fs.existsSync(filePath)) return;
@@ -1001,12 +1069,27 @@ export function buildFragments(message: string, emotesTag: string) {
         !Array.isArray(data.events) ||
         data.events.some((evt: any) => !evt || !evt.event_type);
 
+      const hasDatalessEmbedded =
+        Array.isArray(data.emotes) ||
+        (Array.isArray(data.embeddedData?.thirdParty) &&
+          data.embeddedData.thirdParty.length !==
+            filterEmbeddedEntriesWithBytes(data.embeddedData.thirdParty).length) ||
+        (Array.isArray(data.embeddedData?.firstParty) &&
+          data.embeddedData.firstParty.length !==
+            filterEmbeddedEntriesWithBytes(data.embeddedData.firstParty).length) ||
+        (Array.isArray(data.embeddedData?.twitchBadges) &&
+          data.embeddedData.twitchBadges.length !==
+            filterEmbeddedBadgesWithBytes(data.embeddedData.twitchBadges).length) ||
+        (data.embeddedData !== undefined &&
+          data.embeddedData !== null &&
+          !sanitizeEmbeddedData(data.embeddedData));
+
       const needsUpdate =
         !data.FileInfo ||
         !data.streamer ||
         typeof data.streamer.id !== 'number' ||
         isNaN(data.streamer.id) ||
-        !data.embeddedData ||
+        hasDatalessEmbedded ||
         hasUnnormalizedEvents;
 
       if (needsUpdate) {
@@ -1074,11 +1157,24 @@ export function buildFragments(message: string, emotesTag: string) {
 
   const cancelledRenderTaskIds = new Set<string>();
 
+  export interface RenderSegmentInput {
+    filename: string;
+    width: number;
+    height: number;
+    trimStartSec?: number | null;
+    trimEndSec?: number | null;
+    customOutputName?: string;
+  }
+
   interface RenderJob {
     taskId: string;
+    pipelineTaskId?: string;
     channelLogin: string;
     folderPath: string;
-    segments: { filename: string; width: number; height: number }[];
+    segments: RenderSegmentInput[];
+    autoCompositeOverride?: boolean;
+    chatRenderOverrides?: Partial<ChatRenderConfig>;
+    syncOffsetOverride?: number | null;
     resolve: () => void;
     reject: (err: any) => void;
   }
@@ -1086,53 +1182,293 @@ export function buildFragments(message: string, emotesTag: string) {
   const renderQueue: RenderJob[] = [];
   let isRenderRunning = false;
 
+  function parseRenderPercent(text: string): number | null {
+    const m = text.match(/(\d+(?:\.\d+)?)%/);
+    return m ? Math.min(100, Math.max(0, parseFloat(m[1]))) : null;
+  }
+
+  function hasPipelineTask(pipelineTaskId?: string): pipelineTaskId is string {
+    return Boolean(pipelineTaskId && state.activeTasks[pipelineTaskId]?.pipelineStages);
+  }
+
+  function markPipelineRenderCancelled(pipelineTaskId: string) {
+    const parent = state.activeTasks[pipelineTaskId];
+    if (!parent?.pipelineStages) return;
+    const hasPendingComposite = parent.pipelineStages.some(
+      (s) => s.key === "composite" && s.status === "pending"
+    );
+    if (hasPendingComposite) {
+      updatePipelineStage(pipelineTaskId, "composite", {
+        status: "skipped",
+        detail: "Skipped",
+        percent: null,
+      });
+    }
+    updatePipelineStage(
+      pipelineTaskId,
+      "chat_render",
+      { status: "cancelled", detail: "Cancelled by user", percent: null },
+      {
+        status: "cancelled",
+        actionRequired: false,
+        activeRenderTaskId: null,
+        actions: [{ label: "Open Folder", value: "open_folder" }],
+      }
+    );
+  }
+
+  function isAutoCompositeEnabledForRender(
+    channelLogin: string,
+    folderPath: string,
+    autoCompositeOverride?: boolean
+  ): boolean {
+    const cleaned = cleanChannelName(channelLogin || "");
+    const matchingSession = Object.values(state.activeDownloadSessions || {}).find(
+      (s) =>
+        (s?.folderPath && path.resolve(s.folderPath).toLowerCase() === path.resolve(folderPath).toLowerCase()) ||
+        (cleaned && cleanChannelName(s.channel) === cleaned)
+    );
+    const captureMode =
+      matchingSession?.captureMode ||
+      (cleaned ? state.config?.channelCaptureModes?.[cleaned] : undefined) ||
+      "both";
+    if (captureMode === "chat_only" || captureMode === "video_only") {
+      return false;
+    }
+    if (autoCompositeOverride !== undefined) {
+      return Boolean(autoCompositeOverride);
+    }
+    if (matchingSession && typeof matchingSession.autoComposite === "boolean") {
+      return matchingSession.autoComposite;
+    }
+    if (cleaned && typeof state.config?.channelAutoComposite?.[cleaned] === "boolean") {
+      return Boolean(state.config.channelAutoComposite[cleaned]);
+    }
+    return Boolean(state.config?.compositor?.autoComposite);
+  }
+
+  interface ActiveRenderController {
+    renderTaskId: string;
+    pipelineTaskId?: string;
+    child: ChildProcess;
+    ipcSupported: boolean;
+    ipcReady: boolean;
+    state: "running" | "pausing" | "paused" | "resuming";
+    requestPause: () => Promise<{ ok: boolean; error?: string }>;
+    requestResume: () => Promise<{ ok: boolean; error?: string }>;
+    requestCancel: () => void;
+  }
+
+  const activeRenderControllers = new Map<string, ActiveRenderController>();
+
+  function findActiveRenderController(taskId: string): ActiveRenderController | undefined {
+    const direct = activeRenderControllers.get(taskId);
+    if (direct) return direct;
+    const parent = state.activeTasks[taskId];
+    if (parent?.activeRenderTaskId) {
+      const byChild = activeRenderControllers.get(parent.activeRenderTaskId);
+      if (byChild) return byChild;
+    }
+    for (const ctrl of activeRenderControllers.values()) {
+      if (ctrl.pipelineTaskId === taskId) return ctrl;
+    }
+    return undefined;
+  }
+
+  export async function pauseChatRenderTask(taskId: string): Promise<{ ok: boolean; error?: string }> {
+    const ctrl = findActiveRenderController(taskId);
+    if (!ctrl) {
+      return { ok: false, error: "No active chat render process found for this task" };
+    }
+    if (!ctrl.ipcSupported) {
+      return {
+        ok: false,
+        error: "Installed ChatRenderCLI does not support --ipc-control. Use Pause Queue to hold upcoming jobs.",
+      };
+    }
+    await setProcessingQueuePaused(true, { silentLog: true });
+    return ctrl.requestPause();
+  }
+
+  export async function resumeChatRenderTask(
+    taskId: string,
+    options?: { unpauseQueue?: boolean }
+  ): Promise<{ ok: boolean; error?: string }> {
+    const ctrl = findActiveRenderController(taskId);
+    if (!ctrl) {
+      // If the task is sitting paused in the render queue, unpausing the queue resumes it.
+      const isQueued = renderQueue.some(
+        (j) => j.taskId === taskId || j.pipelineTaskId === taskId
+      );
+      if (isQueued && isProcessingQueuePaused()) {
+        await setProcessingQueuePaused(false, { resumePausedActiveJobs: true });
+        return { ok: true };
+      }
+      return { ok: false, error: "No paused chat render found for this task" };
+    }
+    const res = await ctrl.requestResume();
+    if (res.ok && options?.unpauseQueue !== false && isProcessingQueuePaused()) {
+      await setProcessingQueuePaused(false, { resumePausedActiveJobs: false, silentLog: true });
+    }
+    return res;
+  }
+
+  export async function resumeAllPausedChatRenders(): Promise<number> {
+    let count = 0;
+    for (const ctrl of activeRenderControllers.values()) {
+      if (ctrl.state === "paused" || ctrl.state === "pausing") {
+        const res = await ctrl.requestResume();
+        if (res.ok) count++;
+      }
+    }
+    return count;
+  }
+
+  function refreshQueuedRenderTaskStatuses() {
+    const queuePaused = isProcessingQueuePaused();
+    const blockedByCompositor = isCompositorBlockingChatRender();
+    renderQueue.forEach((qJob, idx) => {
+      const detail = queuePaused
+        ? `Paused in queue (Position #${idx + 1})`
+        : blockedByCompositor
+        ? `Waiting for GPU Compositor (Position #${idx + 1})...`
+        : `Queued (Position #${idx + 1} in line)...`;
+      const targetStatus = queuePaused ? "paused" : "running";
+      if (hasPipelineTask(qJob.pipelineTaskId)) {
+        updatePipelineStage(
+          qJob.pipelineTaskId,
+          "chat_render",
+          { status: targetStatus, detail, percent: null },
+          {
+            status: targetStatus,
+            actionRequired: false,
+            canPause: null,
+            pauseDisabledReason: null,
+            pauseTransition: null,
+            actions: [{ label: "Cancel", value: "cancel_render" }],
+            activeRenderTaskId: qJob.taskId,
+          }
+        );
+        return;
+      }
+      const qTask = state.activeTasks[qJob.taskId];
+      if (qTask && (qTask.status === "running" || qTask.status === "paused")) {
+        updateTask(
+          qJob.taskId,
+          qTask.name || "Rendering Chat",
+          detail,
+          targetStatus,
+          false,
+          [{ label: "Cancel", value: "cancel_render" }]
+        );
+      }
+    });
+  }
+
   export function abortChatProcess(taskId: string) {
-    cancelledRenderTaskIds.add(taskId);
-    if (state.activeTasks[taskId]) {
-      state.activeTasks[taskId].cancelled = true;
+    const parentPipeline =
+      Object.values(state.activeTasks).find((t) => t.activeRenderTaskId === taskId) ||
+      (state.activeTasks[taskId]?.activeRenderTaskId ? state.activeTasks[taskId] : undefined);
+    const resolvedRenderId = parentPipeline?.activeRenderTaskId || taskId;
+
+    cancelledRenderTaskIds.add(resolvedRenderId);
+    if (state.activeTasks[resolvedRenderId]) {
+      state.activeTasks[resolvedRenderId].cancelled = true;
     }
 
-    const qIdx = renderQueue.findIndex(j => j.taskId === taskId);
+    const qIdx = renderQueue.findIndex((j) => j.taskId === resolvedRenderId);
     if (qIdx !== -1) {
       const [removedJob] = renderQueue.splice(qIdx, 1);
-      addLog(`[Render Queue] Removed cancelled task ${taskId} from render queue.`);
-      removeTask(taskId);
+      addLog(`[Render Queue] Removed cancelled task ${resolvedRenderId} from render queue.`);
+      if (hasPipelineTask(removedJob.pipelineTaskId)) {
+        markPipelineRenderCancelled(removedJob.pipelineTaskId);
+      } else if (parentPipeline?.pipelineStages) {
+        markPipelineRenderCancelled(parentPipeline.id);
+      } else {
+        removeTask(resolvedRenderId);
+      }
       removedJob.resolve();
-      renderQueue.forEach((qJob, idx) => {
-        const qTask = state.activeTasks[qJob.taskId];
-        if (qTask && qTask.status === 'running') {
-          updateTask(
-            qJob.taskId,
-            qTask.name || "Rendering Chat",
-            `Queued (Position #${idx + 1} in line)...`,
-            "running",
-            false,
-            [{ label: "Cancel", value: "cancel_render" }]
-          );
-        }
-      });
+      refreshQueuedRenderTaskStatuses();
+      notifyHeavyJobIdle();
       return;
     }
 
-    const child = state.activeProcesses[taskId];
-    if (child && typeof child.kill === 'function') {
+    const ctrl = activeRenderControllers.get(resolvedRenderId);
+    const child = ctrl?.child || state.activeProcesses[resolvedRenderId];
+    if (ctrl) {
       try {
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          try { child.kill('SIGKILL'); } catch (e) {}
-        }, 1000);
-      } catch (e) {}
-      delete state.activeProcesses[taskId];
+        ctrl.requestCancel();
+      } catch {}
     }
-    removeTask(taskId);
+    if (child && typeof child.kill === 'function') {
+      const pid = child.pid;
+      const wasPaused = ctrl?.state === "paused" || ctrl?.state === "pausing";
+      try {
+        if (!ctrl?.ipcSupported) {
+          if (pid && process.platform === "win32") {
+            // On Windows, child.kill('SIGTERM') terminates only the parent PID via TerminateProcess,
+            // leaving child ffmpeg.exe workers orphaned. Tear down the entire process tree directly.
+            void forceKillProcessTree(pid);
+          } else {
+            child.kill('SIGTERM');
+          }
+        }
+        setTimeout(() => {
+          try {
+            if (child.exitCode === null) {
+              if (pid && (wasPaused || process.platform === "win32")) {
+                void forceKillProcessTree(pid);
+              } else {
+                child.kill('SIGKILL');
+              }
+            }
+          } catch (e) {}
+        }, ctrl?.ipcSupported ? 3000 : 1000);
+      } catch (e) {}
+      delete state.activeProcesses[resolvedRenderId];
+    }
+    activeRenderControllers.delete(resolvedRenderId);
+    if (parentPipeline?.pipelineStages) {
+      markPipelineRenderCancelled(parentPipeline.id);
+    } else {
+      removeTask(resolvedRenderId);
+    }
+    notifyHeavyJobIdle();
   }
 
   export function startChatRenderMultiple(
     channelLogin: string,
     folderPath: string,
-    segments: { filename: string; width: number; height: number }[]
+    segments: RenderSegmentInput[],
+    options?: {
+      autoCompositeOverride?: boolean;
+      pipelineTaskId?: string;
+      chatRenderOverrides?: Partial<ChatRenderConfig>;
+      syncOffsetOverride?: number | null;
+    }
   ): Promise<void> {
+    // When auto-composite is active on a multi-segment batch, split into 1 render job per segment
+    // so Segment A renders -> immediately hands off to GPU Compositor -> finishes Segment A before
+    // Segment B begins chat rendering.
+    if (
+      segments.length > 1 &&
+      isAutoCompositeEnabledForRender(channelLogin, folderPath, options?.autoCompositeOverride)
+    ) {
+      return Promise.all(
+        segments.map((seg, idx) =>
+          startChatRenderMultiple(channelLogin, folderPath, [seg], {
+            ...options,
+            pipelineTaskId: idx === 0 ? options?.pipelineTaskId : undefined,
+          })
+        )
+      ).then(() => undefined);
+    }
+
     const taskId = `render_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const pipelineTaskId =
+      options?.pipelineTaskId && state.activeTasks[options.pipelineTaskId]?.pipelineStages
+        ? options.pipelineTaskId
+        : undefined;
     const initialFileLabel = segments.length === 1 && segments[0].filename 
       ? segments[0].filename 
       : (segments.length > 1 ? `${segments.length} files` : channelLogin);
@@ -1140,26 +1476,64 @@ export function buildFragments(message: string, emotesTag: string) {
     return new Promise<void>((resolve, reject) => {
       const job: RenderJob = {
         taskId,
+        pipelineTaskId,
         channelLogin,
         folderPath,
         segments,
+        autoCompositeOverride: options?.autoCompositeOverride,
+        chatRenderOverrides: options?.chatRenderOverrides,
+        syncOffsetOverride: options?.syncOffsetOverride,
         resolve,
         reject
       };
 
       renderQueue.push(job);
 
-      if (isRenderRunning) {
+      const queuePaused = isProcessingQueuePaused();
+      const blockedByCompositor = isCompositorBlockingChatRender();
+      if (isRenderRunning || blockedByCompositor || queuePaused) {
         const queuePos = renderQueue.length;
-        addLog(`[Render Queue] Chat render queued for ${initialFileLabel} (Position #${queuePos} in queue).`);
-        updateTask(
-          taskId,
-          `Rendering Chat (${initialFileLabel})`,
-          `Queued (Position #${queuePos} in line)...`,
-          "running",
-          false,
-          [{ label: "Cancel", value: "cancel_render" }]
+        const queuedDetail = queuePaused
+          ? `Paused in queue (Position #${queuePos})`
+          : blockedByCompositor && !isRenderRunning
+          ? `Waiting for GPU Compositor (Position #${queuePos})...`
+          : `Queued for Chat Renderer (Position #${queuePos} in line)...`;
+        const targetStatus = queuePaused ? "paused" : "running";
+        addLog(
+          queuePaused
+            ? `[Render Queue] Chat render held for ${initialFileLabel} — processing queue is paused (Position #${queuePos}).`
+            : blockedByCompositor && !isRenderRunning
+            ? `[Render Queue] Chat render queued for ${initialFileLabel} — waiting for GPU Compositor to finish (Position #${queuePos}).`
+            : `[Render Queue] Chat render queued for ${initialFileLabel} (Position #${queuePos} in queue).`
         );
+        if (hasPipelineTask(pipelineTaskId)) {
+          updatePipelineStage(
+            pipelineTaskId,
+            "chat_render",
+            { status: targetStatus, detail: queuedDetail, percent: null },
+            {
+              status: targetStatus,
+              actionRequired: false,
+              canPause: null,
+              pauseDisabledReason: null,
+              actions: [{ label: "Cancel", value: "cancel_render" }],
+              activeRenderTaskId: taskId,
+            }
+          );
+        } else {
+          updateTask(
+            taskId,
+            `Rendering Chat: ${initialFileLabel}`,
+            queuedDetail,
+            targetStatus,
+            false,
+            [{ label: "Cancel", value: "cancel_render" }]
+          );
+          if (state.activeTasks[taskId]) {
+            state.activeTasks[taskId].channelLogin = channelLogin;
+            state.activeTasks[taskId].folderPath = folderPath;
+          }
+        }
       } else {
         processNextRenderJob();
       }
@@ -1169,56 +1543,247 @@ export function buildFragments(message: string, emotesTag: string) {
   async function processNextRenderJob() {
     if (isRenderRunning || renderQueue.length === 0) return;
 
+    if (isProcessingQueuePaused() || isCompositorBlockingChatRender()) {
+      refreshQueuedRenderTaskStatuses();
+      return;
+    }
+
     const job = renderQueue.shift()!;
     isRenderRunning = true;
 
     if (cancelledRenderTaskIds.has(job.taskId) || state.activeTasks[job.taskId]?.cancelled) {
       addLog(`[Render Queue] Skipping cancelled chat render job ${job.taskId}.`);
-      removeTask(job.taskId);
+      if (hasPipelineTask(job.pipelineTaskId)) {
+        markPipelineRenderCancelled(job.pipelineTaskId);
+      } else {
+        removeTask(job.taskId);
+      }
       job.resolve();
       isRenderRunning = false;
-      processNextRenderJob();
+      notifyHeavyJobIdle();
       return;
     }
 
+    let renderedSegments: { chatJsonFilename: string; renderedChatPath: string }[] = [];
+    const willTryAutoComposite = isAutoCompositeEnabledForRender(
+      job.channelLogin,
+      job.folderPath,
+      job.autoCompositeOverride
+    );
     try {
-      await executeChatRenderMultiple(job.taskId, job.channelLogin, job.folderPath, job.segments);
+      renderedSegments = await executeChatRenderMultiple(
+        job.taskId,
+        job.channelLogin,
+        job.folderPath,
+        job.segments,
+        job.pipelineTaskId,
+        willTryAutoComposite,
+        job.chatRenderOverrides,
+        job.syncOffsetOverride
+      );
       job.resolve();
     } catch (err: any) {
       addLog(`[Render Queue] Chat render job ${job.taskId} failed: ${err.message}`);
       job.reject(err);
     } finally {
+      // Release render lock BEFORE dispatching auto-composite so the newly queued GPU Compositor
+      // job immediately sees chatIsBusy() === false, claims priority, and completes Segment A
+      // before Segment B starts chat rendering.
       isRenderRunning = false;
-      renderQueue.forEach((qJob, idx) => {
-        const qTask = state.activeTasks[qJob.taskId];
-        if (qTask && qTask.status === 'running') {
-          updateTask(
-            qJob.taskId,
-            qTask.name || "Rendering Chat",
-            `Queued (Position #${idx + 1} in line)...`,
-            "running",
-            false,
-            [{ label: "Cancel", value: "cancel_render" }]
+
+      let anyCompositeQueued = false;
+      if (renderedSegments.length > 0 && !cancelledRenderTaskIds.has(job.taskId)) {
+        for (let segIdx = 0; segIdx < renderedSegments.length; segIdx++) {
+          const seg = renderedSegments[segIdx];
+          try {
+            const queued = await dispatchAutoCompositeForRenderedSegment({
+              channelLogin: job.channelLogin,
+              folderPath: job.folderPath,
+              chatJsonFilename: seg.chatJsonFilename,
+              renderedChatPath: seg.renderedChatPath,
+              autoCompositeOverride: job.autoCompositeOverride,
+              pipelineTaskId: segIdx === 0 ? job.pipelineTaskId : undefined,
+            });
+            if (queued) anyCompositeQueued = true;
+          } catch (compErr: any) {
+            addLog(`[Auto-Composite] Failed to queue composite for ${seg.chatJsonFilename}: ${compErr?.message || compErr}`);
+          }
+        }
+      }
+
+      // If this render belonged to a unified pipeline card expecting auto-composite,
+      // but composite was skipped (e.g. no paired video), cleanly finalize the card now.
+      if (
+        hasPipelineTask(job.pipelineTaskId) &&
+        !cancelledRenderTaskIds.has(job.taskId) &&
+        !anyCompositeQueued
+      ) {
+        const parentTask = state.activeTasks[job.pipelineTaskId];
+        const chatStage = parentTask?.pipelineStages?.find((s) => s.key === "chat_render");
+        if (
+          parentTask &&
+          parentTask.status === "running" &&
+          !parentTask.activeCompositeTaskId &&
+          chatStage?.status === "success"
+        ) {
+          const hasPairedVideo = renderedSegments.some((seg) => {
+            const stem = seg.chatJsonFilename.replace(/\.json$/i, "");
+            return (
+              fs.existsSync(path.join(job.folderPath, `${stem}.mp4`)) ||
+              fs.existsSync(path.join(job.folderPath, `${stem}.ts`))
+            );
+          });
+          updatePipelineStage(
+            job.pipelineTaskId,
+            "chat_render",
+            { status: "success" },
+            {
+              status: "success",
+              actionRequired: false,
+              activeRenderTaskId: null,
+              removePendingStagesAfter: "chat_render",
+              actions: [
+                ...(hasPairedVideo ? [{ label: "Open Compositor", value: "open_compositor" }] : []),
+                { label: "Open Folder", value: "open_folder" },
+              ],
+            }
           );
         }
-      });
-      processNextRenderJob();
+      }
+
+      refreshQueuedRenderTaskStatuses();
+      notifyHeavyJobIdle();
     }
+  }
+
+  registerChatRenderCoordinator({
+    isBusy: () => isRenderRunning,
+    pump: () => {
+      void processNextRenderJob();
+    },
+    getQueuedCount: () => renderQueue.length,
+    refreshQueuedLabels: () => refreshQueuedRenderTaskStatuses(),
+    resumePausedJobs: () => resumeAllPausedChatRenders(),
+  });
+
+  function formatRenderDurationShort(sec: number): string {
+    if (!Number.isFinite(sec) || sec <= 0) return "0s";
+    const s = Math.round(sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return `${h}h ${m}m ${rem}s`;
+    if (m > 0) return `${m}m ${rem}s`;
+    return `${rem}s`;
+  }
+
+  function formatRenderSizeShort(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+    const gb = bytes / (1024 * 1024 * 1024);
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = bytes / (1024 * 1024);
+    if (mb >= 1) return `${mb.toFixed(0)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   }
 
   async function executeChatRenderMultiple(
     taskId: string,
     channelLogin: string,
     folderPath: string,
-    segments: { filename: string; width: number; height: number }[]
-  ) {
+    segments: RenderSegmentInput[],
+    pipelineTaskId?: string,
+    willTryAutoComposite = false,
+    chatRenderOverrides?: Partial<ChatRenderConfig>,
+    syncOffsetOverride?: number | null
+  ): Promise<{ chatJsonFilename: string; renderedChatPath: string }[]> {
     const initialFileLabel = segments.length === 1 && segments[0].filename ? segments[0].filename : (segments.length > 1 ? `${segments.length} files` : channelLogin);
-    updateTask(taskId, `Rendering Chat (${initialFileLabel})`, "Initializing...", "running", false, [{ label: "Cancel", value: "cancel_render" }]);
+
+    const pushRenderRunning = (
+      titleLabel: string,
+      detail: string,
+      opts?: {
+        status?: "running" | "paused";
+        canPause?: boolean | null;
+        pauseDisabledReason?: string | null;
+        pauseTransition?: "pausing" | "resuming" | null;
+        pausedAt?: number | null;
+        explicitPercent?: number | null;
+      }
+    ) => {
+      const targetStatus = opts?.status || "running";
+      const pct = opts?.explicitPercent !== undefined ? opts.explicitPercent : parseRenderPercent(detail);
+      if (hasPipelineTask(pipelineTaskId)) {
+        updatePipelineStage(
+          pipelineTaskId,
+          "chat_render",
+          { status: targetStatus, detail, percent: pct },
+          {
+            status: targetStatus,
+            actionRequired: false,
+            actions: [{ label: "Cancel", value: "cancel_render" }],
+            activeRenderTaskId: taskId,
+            ...(opts?.canPause !== undefined ? { canPause: opts.canPause } : {}),
+            ...(opts?.pauseDisabledReason !== undefined ? { pauseDisabledReason: opts.pauseDisabledReason } : {}),
+            ...(opts?.pauseTransition !== undefined ? { pauseTransition: opts.pauseTransition } : {}),
+            ...(opts?.pausedAt !== undefined ? { pausedAt: opts.pausedAt } : {}),
+          }
+        );
+      } else {
+        updateTask(taskId, `Rendering Chat: ${titleLabel}`, detail, targetStatus, false, [{ label: "Cancel", value: "cancel_render" }]);
+        if (state.activeTasks[taskId]) {
+          state.activeTasks[taskId].channelLogin = channelLogin;
+          state.activeTasks[taskId].folderPath = folderPath;
+          if (opts?.canPause === null) delete state.activeTasks[taskId].canPause;
+          else if (opts?.canPause !== undefined) state.activeTasks[taskId].canPause = opts.canPause;
+          if (opts?.pauseDisabledReason === null) delete state.activeTasks[taskId].pauseDisabledReason;
+          else if (opts?.pauseDisabledReason !== undefined) state.activeTasks[taskId].pauseDisabledReason = opts.pauseDisabledReason;
+          if (opts?.pauseTransition === null) delete state.activeTasks[taskId].pauseTransition;
+          else if (opts?.pauseTransition !== undefined) state.activeTasks[taskId].pauseTransition = opts.pauseTransition;
+          if (opts?.pausedAt === null || targetStatus === "running") delete state.activeTasks[taskId].pausedAt;
+          else if (opts?.pausedAt !== undefined) state.activeTasks[taskId].pausedAt = opts.pausedAt;
+          emitTasksDelta(() => Object.values(state.activeTasks), true);
+        }
+      }
+    };
+
+    const pushRenderError = (titleLabel: string, detail: string) => {
+      if (hasPipelineTask(pipelineTaskId)) {
+        const parent = state.activeTasks[pipelineTaskId];
+        if (parent?.pipelineStages?.some((s) => s.key === "composite" && s.status === "pending")) {
+          updatePipelineStage(pipelineTaskId, "composite", {
+            status: "skipped",
+            detail: "Skipped",
+            percent: null,
+          });
+        }
+        updatePipelineStage(
+          pipelineTaskId,
+          "chat_render",
+          { status: "error", detail, percent: null },
+          {
+            status: "error",
+            actionRequired: true,
+            activeRenderTaskId: null,
+            canPause: null,
+            pauseDisabledReason: null,
+            pauseTransition: null,
+            actions: [
+              { label: "Retry Render", value: "render_chat" },
+              { label: "Open Folder", value: "open_folder" },
+            ],
+          }
+        );
+      } else {
+        updateTask(taskId, `Render Failed: ${titleLabel}`, detail, "error", true, [{ label: "Close", value: "dismiss" }]);
+      }
+    };
+
+    pushRenderRunning(initialFileLabel, "Preparing chat data & renderer...");
 
     if (segments.length === 0) {
       addLog(`[Render] No segments provided for ${folderPath}`);
-      updateTask(taskId, `Rendering Chat (${initialFileLabel})`, "Error: No segments", "error", true, [{ label: "Close", value: "dismiss" }]);
-      return;
+      pushRenderError(initialFileLabel, "Error: No segments");
+      return [];
     }
 
     let files: string[] = [];
@@ -1228,6 +1793,14 @@ export function buildFragments(message: string, emotesTag: string) {
     } catch (e) {}
 
     const isTaskCancelled = () => cancelledRenderTaskIds.has(taskId) || Boolean(state.activeTasks[taskId]?.cancelled);
+    const batchStartWallMs = Date.now();
+    let batchPausedTotalMs = 0;
+    const completedRenderedSegments: { chatJsonFilename: string; renderedChatPath: string }[] = [];
+    let totalRenderedBytes = 0;
+    let lastRenderedDims = "";
+    let lastRenderedCodec = "";
+    let lastRenderedTargetSec = 0;
+    let lastRenderedFps = 60;
 
     for (let i = 0; i < segments.length; i++) {
       if (isTaskCancelled()) break;
@@ -1248,14 +1821,22 @@ export function buildFragments(message: string, emotesTag: string) {
       // Ensure chat JSON is valid and repair any syntax errors before rendering
       await repairChatJsonFile(inputPath);
 
-      const cr = (state.config.chatRender || {}) as any;
-      let format = cr.format || "mp4";
-      if ((cr.codec === "vp8" || cr.codec === "vp9") && format !== "webm" && format !== "mkv") {
-        format = "webm";
-      } else if (cr.codec === "prores" && format !== "mov" && format !== "mkv") {
-        format = "mov";
-      }
-      const outputPath = path.join(folderPath, `rendered_${chatFile.replace('.json', '')}.${format}`);
+      const cr: Partial<ChatRenderConfig> = {
+        ...(state.config.chatRender || {}),
+        ...(chatRenderOverrides || {}),
+      };
+      const format = resolveRenderOutputFormat(cr);
+      const rawCustomStem = segment.customOutputName
+        ? path
+            .basename(String(segment.customOutputName).trim())
+            .replace(/\.[^.]+$/, "")
+            .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+            .trim()
+        : "";
+      const outputFilename = rawCustomStem
+        ? `${rawCustomStem}.${format}`
+        : `rendered_${chatFile.replace(/\.json$/i, "")}.${format}`;
+      const outputPath = path.join(folderPath, outputFilename);
       
       // Look for the corresponding video file to determine true media container duration
       const matchingBase = chatFile.replace('.json', '');
@@ -1341,14 +1922,17 @@ export function buildFragments(message: string, emotesTag: string) {
         }
       }
 
-      // Select sync offset based on detected broadcast codec
-      const defaultOffset = isHevcStream ? -7.5 : -2.5;
-      const configuredOffset = isHevcStream
-        ? (cr.syncOffsetHevc !== undefined ? cr.syncOffsetHevc : -7.5)
-        : (cr.syncOffset !== undefined ? cr.syncOffset : -2.5);
-      const syncOffset = typeof configuredOffset === 'number' ? configuredOffset : (parseFloat(configuredOffset) || defaultOffset);
+      // Select sync offset based on manual override or detected broadcast codec
+      const hasSyncOverride =
+        syncOffsetOverride !== undefined &&
+        syncOffsetOverride !== null &&
+        Number.isFinite(Number(syncOffsetOverride));
+      const syncOffset = hasSyncOverride
+        ? Number(syncOffsetOverride)
+        : getEffectiveRenderSyncOffsetSec(isHevcStream);
+      const exactRenderEndSec = probedVideoDuration > 0 ? parseFloat(probedVideoDuration.toFixed(3)) : 0;
 
-      addLog(`[Render] Detected stream format for ${chatFile}: ${isHevcStream ? 'HEVC / 1440p (Enhanced)' : 'Standard H.264 (1080p)'}${manifestHevc !== null ? ' [manifest]' : ''}. Using sync offset: ${syncOffset}s.`);
+      addLog(`[Render] Detected stream format for ${chatFile}: ${isHevcStream ? 'HEVC / 1440p (Enhanced)' : 'Standard H.264 (1080p)'}${manifestHevc !== null ? ' [manifest]' : ''}. Using sync offset: ${syncOffset}s${hasSyncOverride ? ' [manual override]' : ''}.`);
 
       // Inspect raw input chat file before syncOffset / drift scaling to detect VOD chat messages for Smart Dispersion
       let containsVodChat = /vod_chat|vod_backfill|vod_broadcast/i.test(chatFile);
@@ -1369,54 +1953,91 @@ export function buildFragments(message: string, emotesTag: string) {
         addLog(`[Render] Warning reading chat data for pre-inspection: ${e.message}`);
       }
 
-      if (syncOffset !== 0) {
-        try {
-          const chatData = parsedInputChatData || JSON.parse(await fs.promises.readFile(inputPath, 'utf8'));
+      const needsVideoEndSync =
+        exactRenderEndSec > 0 &&
+        (!parsedInputChatData?.video ||
+          Math.abs(Number(parsedInputChatData.video.end || 0) - exactRenderEndSec) > 0.05 ||
+          Math.abs(Number(parsedInputChatData.video.length || 0) - exactRenderEndSec) > 0.05);
 
-          if (chatData && chatData.comments && Array.isArray(chatData.comments)) {
-            chatData.comments = applySyncOffsetToComments(
-              chatData.comments,
-              syncOffset,
-              state.config.preStreamChatMaxMessages ?? 45
-            );
+      if (syncOffset !== 0 || needsVideoEndSync) {
+        try {
+          const chatData = parsedInputChatData
+            ? JSON.parse(JSON.stringify(parsedInputChatData))
+            : JSON.parse(await fs.promises.readFile(inputPath, 'utf8'));
+
+          if (syncOffset !== 0) {
+            if (chatData && chatData.comments && Array.isArray(chatData.comments)) {
+              chatData.comments = applySyncOffsetToComments(
+                chatData.comments,
+                syncOffset,
+                state.config.preStreamChatMaxMessages ?? 45
+              );
+            }
+            if (chatData) {
+              chatData.events = applySyncOffsetToEvents(
+                Array.isArray(chatData.events) ? chatData.events : [],
+                syncOffset
+              );
+            }
           }
-          if (chatData) {
-            chatData.events = applySyncOffsetToEvents(
-              Array.isArray(chatData.events) ? chatData.events : [],
-              syncOffset
-            );
+          if (exactRenderEndSec > 0 && chatData) {
+            if (!chatData.video || typeof chatData.video !== "object") {
+              chatData.video = { start: 0, end: exactRenderEndSec, length: exactRenderEndSec };
+            } else {
+              chatData.video.end = exactRenderEndSec;
+              chatData.video.length = exactRenderEndSec;
+            }
           }
+          const normalizedTemp = normalizeTwitchDownloaderSchema(chatData);
           tempPath = path.join(folderPath, `temp_render_${Date.now()}_${Math.random().toString(36).substring(7)}.json`);
-          await fs.promises.writeFile(tempPath, JSON.stringify(chatData), 'utf8');
+          await fs.promises.writeFile(tempPath, JSON.stringify(normalizedTemp), 'utf8');
           renderInputPath = tempPath;
-          addLog(
-            `[Render] Applied ${isHevcStream ? 'HEVC (-7.5s default)' : 'H.264 (-2.5s default)'} syncOffset of ${syncOffset}s to chat data (${chatData?.comments?.length || 0} comments, ${chatData?.events?.length || 0} broadcast events).`
-          );
+          if (syncOffset !== 0) {
+            addLog(
+              `[Render] Applied ${isHevcStream ? 'HEVC (-7.5s default)' : 'H.264 (-2.5s default)'} syncOffset of ${syncOffset}s to chat data (${chatData?.comments?.length || 0} comments, ${chatData?.events?.length || 0} broadcast events).`
+            );
+          }
         } catch(e: any) {
-          addLog(`[Render] Failed to apply sync offset: ${e.message}`);
+          addLog(`[Render] Failed to prepare temp render JSON: ${e.message}`);
         }
       }
 
-      // Intelligent Clock Drift Compensation for Long Broadcasts (> 1 hour)
+      // Intelligent Clock Drift Compensation (prefers slice-time PDT piecewise mapping; falls back to segments.jsonl / chatSpan on legacy recordings)
       const enableDriftCompensation = cr.autoCompensateClockDrift ?? true;
-      if (enableDriftCompensation && probedVideoDuration > 3600) {
+      if (enableDriftCompensation && probedVideoDuration >= 1800) {
         try {
           const rawChat = await fs.promises.readFile(renderInputPath, 'utf8');
           const chatObj = safeParseChatData(
             rawChat,
             renderInputPath === tempPath ? undefined : inputPath
           );
-          if (chatObj && Array.isArray(chatObj.comments) && chatObj.comments.length > 0) {
-            const maxCommentOffset = Math.max(...chatObj.comments.map((c: any) => c.content_offset_seconds || 0));
-            const chatSpan = Math.max(chatObj.video?.length || 0, maxCommentOffset);
-            const deltaSec = Math.abs(chatSpan - probedVideoDuration);
-            const ppm = (deltaSec / chatSpan) * 1e6;
+          if (chatObj?.clockDrift?.applied === true) {
+            addLog(
+              `[Render Drift] Slice already clock-drift compensated at compile time (${chatObj.clockDrift.mode}, ${chatObj.clockDrift.ppm} PPM, ${chatObj.clockDrift.totalDriftSec}s) — skipping render-time rescale.`
+            );
+          } else if (chatObj && Array.isArray(chatObj.comments) && chatObj.comments.length > 0) {
+            let driftScale: number | null = null;
+            let driftLogDetail = "";
 
-            // Intelligent guard: Only apply linear scaling if duration is > 1 hour,
-            // drift is within realistic clock/frame rate tolerance (20 to 1000 PPM, e.g. 1s to 120s over 10h),
-            // and not an accidental massive gap or cut.
-            if (chatSpan > 3600 && ppm >= 20 && ppm <= 1000 && deltaSec >= 1.0 && deltaSec <= 120) {
-              const driftScale = probedVideoDuration / chatSpan;
+            // 1. Primary fallback for legacy recordings: measure real wall-clock-vs-PTS rate from folder's segments.jsonl
+            const segDrift = estimateFolderRenderDriftFromSegments(folderPath, probedVideoDuration);
+            if (segDrift) {
+              driftScale = segDrift.driftScale;
+              driftLogDetail = `${segDrift.ppm.toFixed(0)} PPM via segments.jsonl (${segDrift.mode}, est. ${segDrift.estimatedDriftSec > 0 ? "-" : "+"}${Math.abs(segDrift.estimatedDriftSec).toFixed(2)}s across ${probedVideoDuration.toFixed(1)}s video, measured on ${segDrift.measuredRunDurationSec.toFixed(0)}s contiguous run)`;
+            } else if (probedVideoDuration > 3600) {
+              // 2. Secondary fallback when no segments.jsonl exists: compare un-probed chatSpan vs probedVideoDuration
+              const maxCommentOffset = Math.max(...chatObj.comments.map((c: any) => c.content_offset_seconds || 0));
+              const chatSpan = Math.max(chatObj.video?.length || 0, maxCommentOffset);
+              const deltaSec = Math.abs(chatSpan - probedVideoDuration);
+              const ppm = chatSpan > 0 ? (deltaSec / chatSpan) * 1e6 : 0;
+
+              if (chatSpan > 3600 && ppm >= 15 && ppm <= 1000 && deltaSec >= 0.5 && deltaSec <= 120) {
+                driftScale = probedVideoDuration / chatSpan;
+                driftLogDetail = `${ppm.toFixed(0)} PPM via chat span (${chatSpan.toFixed(1)}s chat -> ${probedVideoDuration.toFixed(1)}s video)`;
+              }
+            }
+
+            if (driftScale !== null && Number.isFinite(driftScale) && driftScale > 0) {
               for (const c of chatObj.comments) {
                 if (c.content_offset_seconds !== undefined && c.content_offset_seconds > 0 && !isFrameZeroSeededComment(c)) {
                   c.content_offset_seconds = parseFloat((c.content_offset_seconds * driftScale).toFixed(3));
@@ -1424,21 +2045,22 @@ export function buildFragments(message: string, emotesTag: string) {
               }
               if (Array.isArray(chatObj.events)) {
                 for (const evt of chatObj.events) {
-                  if (evt.content_offset_seconds !== undefined && evt.content_offset_seconds > 0) {
+                  if (evt && !evt.carried_over && evt.content_offset_seconds !== undefined && evt.content_offset_seconds > 0) {
                     evt.content_offset_seconds = parseFloat((evt.content_offset_seconds * driftScale).toFixed(3));
                   }
                 }
               }
               if (chatObj.video) {
-                chatObj.video.end = probedVideoDuration;
-                chatObj.video.length = probedVideoDuration;
+                const targetEnd = exactRenderEndSec > 0 ? exactRenderEndSec : probedVideoDuration;
+                chatObj.video.end = targetEnd;
+                chatObj.video.length = targetEnd;
               }
               if (!tempPath) {
                 tempPath = path.join(folderPath, `temp_render_${Date.now()}_${Math.random().toString(36).substring(7)}.json`);
               }
               await fs.promises.writeFile(tempPath, JSON.stringify(chatObj), 'utf8');
               renderInputPath = tempPath;
-              addLog(`[Render Drift] Applied ${ppm.toFixed(0)} PPM clock drift compensation (factor: ${driftScale.toFixed(6)}) across ${chatSpan.toFixed(1)}s chat to match ${probedVideoDuration.toFixed(1)}s video.`);
+              addLog(`[Render Drift] Applied clock drift compensation (factor: ${driftScale.toFixed(6)}, ${driftLogDetail}).`);
             }
           }
         } catch (driftErr: any) {
@@ -1446,186 +2068,133 @@ export function buildFragments(message: string, emotesTag: string) {
         }
       }
 
-      updateTask(taskId, `Rendering Chat (${channelLogin})`, `Rendering segment ${i+1}/${segments.length}... (${chatFile})`, "running", true, [{ label: "Cancel", value: "cancel_render" }]);
+      const segPrefix = segments.length > 1 ? `[${i + 1}/${segments.length}] · ` : "";
+      pushRenderRunning(chatFile, `${segPrefix}Preparing chat assets & renderer...`);
 
       // Pre-flight check & sanitize the JSON file that ChatRenderCLI / TwitchDownloaderCLI will actually read
       await sanitizeChatJsonForRendering(renderInputPath);
 
-      const rawWidth = Math.max(100, Math.min(7680, parseInt(String(segment.width), 10) || 350));
-      const rawHeight = Math.max(100, Math.min(7680, parseInt(String(segment.height), 10) || 800));
-      // Ensure even pixel dimensions required by yuv420p / yuva420p planar pipelines
-      const segWidth = rawWidth % 2 === 0 ? rawWidth : rawWidth + 1;
-      const segHeight = rawHeight % 2 === 0 ? rawHeight : rawHeight + 1;
-
-      const messageColor = cr.messageColor || "#ffffff";
-      const baseArgs = [
-        "chatrender",
-        "-i", renderInputPath,
-        "-o", outputPath,
-        "--chat-width", segWidth.toString(),
-        "--chat-height", segHeight.toString(),
-        "--background-color", cr.backgroundColor || "#111111",
-        "--message-color", messageColor,
-        "--font", cr.font || "Inter",
-        "--font-size", (cr.fontSize || 24).toString(),
-        "--framerate", (cr.framerate || 60).toString(),
-        "--collision", "Overwrite"
-      ];
-
-      if (probedVideoDuration > 0) {
-        baseArgs.push("-e", `${probedVideoDuration.toFixed(2)}s`);
-        addLog(`[Render] Bound chat render ending to probed container duration: ${probedVideoDuration.toFixed(2)}s.`);
-      }
-
-      if (cr.updateRate) baseArgs.push("--update-rate", cr.updateRate.toString());
-      if (cr.alternateBackgrounds) {
-        baseArgs.push("--alternate-backgrounds");
-        if (cr.altBackgroundColor) { baseArgs.push("--alt-background-color", cr.altBackgroundColor); }
-      }
-      const highlightUserMap = new Map<string, string>();
-      const addHighlightUser = (u: string | undefined | null) => {
-        if (!u) return;
-        const cleaned = String(u).trim().replace(/^@/, "");
-        if (!cleaned || cleaned.toLowerCase() === "manual" || cleaned.toLowerCase() === "streamer") return;
-        const lower = cleaned.toLowerCase();
-        if (!highlightUserMap.has(lower)) {
-          highlightUserMap.set(lower, cleaned);
-        }
-      };
-      addHighlightUser(parsedInputChatData?.streamer?.name);
-      addHighlightUser(channelLogin);
-      if (Array.isArray(state.config.channels)) {
-        for (const ch of state.config.channels) {
-          addHighlightUser(ch);
-        }
-      }
-      if (cr.highlightUsers && String(cr.highlightUsers).trim()) {
-        for (const u of String(cr.highlightUsers).split(",")) {
-          addHighlightUser(u);
-        }
-      }
-      if (highlightUserMap.size > 0) {
-        baseArgs.push("--highlight-users", Array.from(highlightUserMap.values()).join(","));
-        if (cr.highlightUserColor) {
-          baseArgs.push("--highlight-user-color", cr.highlightUserColor);
-        }
-      }
-      if (cr.messageFontStyle && cr.messageFontStyle !== "normal") baseArgs.push("--message-fontstyle", cr.messageFontStyle);
-      if (cr.usernameFontStyle && cr.usernameFontStyle !== "bold") baseArgs.push("--username-fontstyle", cr.usernameFontStyle);
-      if (cr.scaleUsername !== undefined && cr.scaleUsername !== 1.0) baseArgs.push("--scale-username", cr.scaleUsername.toString());
-      if (cr.outline) {
-        baseArgs.push("--outline", "--outline-size", (cr.outlineSize || 4).toString());
-      }
-      if (cr.generateMask) baseArgs.push("--generate-mask");
-      if (cr.bttv === false) baseArgs.push("--bttv=false");
-      if (cr.ffz === false) baseArgs.push("--ffz=false");
-      if (cr.stv === false) baseArgs.push("--stv=false");
-      if (cr.allowUnlistedEmotes === false) baseArgs.push("--allow-unlisted-emotes=false");
-      if (cr.badges === false) baseArgs.push("--badges=false");
-      if (cr.subMessages === false) baseArgs.push("--sub-messages=false");
-      const rawDispersion = cr.dispersion;
-      const dispersionMode: 'on' | 'off' | 'smart' =
-        rawDispersion === true || rawDispersion === 'on'
-          ? 'on'
-          : rawDispersion === 'smart'
-          ? 'smart'
-          : 'off';
-      const shouldUseDispersion =
-        dispersionMode === 'on' || (dispersionMode === 'smart' && containsVodChat);
-      if (dispersionMode === 'smart') {
-        addLog(`[Render] Smart Dispersion: ${shouldUseDispersion ? 'ENABLED (detected VOD chat messages)' : 'DISABLED (pure live sub-second chat)'} for ${chatFile}.`);
-      }
-      if (shouldUseDispersion) baseArgs.push("--dispersion");
-      if (cr.offline) baseArgs.push("--offline");
-      if (cr.avatars) baseArgs.push("--avatars");
-      if (cr.readableColors === false) baseArgs.push("--readable-colors=false");
-      if (cr.sharpening) baseArgs.push("--sharpening");
-      if (cr.emojiVendor && cr.emojiVendor !== "notocolor") baseArgs.push("--emoji-vendor", cr.emojiVendor);
-      
-      if (cr.scaleEmote !== undefined && cr.scaleEmote !== 1.0) baseArgs.push("--scale-emote", cr.scaleEmote.toString());
-      if (cr.scaleBadge !== undefined && cr.scaleBadge !== 1.0) baseArgs.push("--scale-badge", cr.scaleBadge.toString());
-      if (cr.scaleEmoji !== undefined && cr.scaleEmoji !== 1.0) baseArgs.push("--scale-emoji", cr.scaleEmoji.toString());
-      if (cr.scaleAvatar !== undefined && cr.scaleAvatar !== 1.0) baseArgs.push("--scale-avatar", cr.scaleAvatar.toString());
-      if (cr.scaleVertical !== undefined) baseArgs.push("--scale-vertical", cr.scaleVertical.toString());
-      else baseArgs.push("--scale-vertical", "0.5");
-      if (cr.scaleSidePadding !== undefined && cr.scaleSidePadding !== 1.0) baseArgs.push("--scale-side-padding", cr.scaleSidePadding.toString());
-      if (cr.scaleSectionHeight !== undefined && cr.scaleSectionHeight !== 1.0) baseArgs.push("--scale-section-height", cr.scaleSectionHeight.toString());
-      if (cr.scaleWordSpace !== undefined && cr.scaleWordSpace !== 1.0) baseArgs.push("--scale-word-space", cr.scaleWordSpace.toString());
-      if (cr.scaleEmoteSpace !== undefined && cr.scaleEmoteSpace !== 1.0) baseArgs.push("--scale-emote-space", cr.scaleEmoteSpace.toString());
-      if (cr.scaleHighlightStroke !== undefined && cr.scaleHighlightStroke !== 1.0) baseArgs.push("--scale-highlight-stroke", cr.scaleHighlightStroke.toString());
-      if (cr.scaleHighlightIndent !== undefined && cr.scaleHighlightIndent !== 1.0) baseArgs.push("--scale-highlight-indent", cr.scaleHighlightIndent.toString());
-
-      if (cr.ignoreUsers) baseArgs.push("--ignore-users", cr.ignoreUsers);
-      if (cr.bannedWords) baseArgs.push("--ban-words", cr.bannedWords);
-      if (cr.badgeFilter !== undefined && cr.badgeFilter !== 0) baseArgs.push("--badge-filter", cr.badgeFilter.toString());
-
-      if (cr.codec) {
-        let outputArgs = "";
-        switch (cr.codec) {
-          case "hevc": outputArgs = `-c:v libx265 -preset:v veryfast -crf 18 -pix_fmt yuv420p "{save_path}"`; break;
-          case "vp8": outputArgs = `-c:v libvpx -pix_fmt yuva420p -auto-alt-ref 0 -crf 18 -b:v 0 -deadline realtime -quality realtime -cpu-used 4 -threads 0 "{save_path}"`; break;
-          case "vp9": outputArgs = `-c:v libvpx-vp9 -crf 18 -b:v 0 -pix_fmt yuva420p "{save_path}"`; break;
-          case "prores": outputArgs = `-c:v prores_ks -profile:v 4 -pix_fmt yuva444p10le "{save_path}"`; break;
-          default: outputArgs = `-c:v libx264 -preset:v veryfast -crf 18 -pix_fmt yuv420p "{save_path}"`; break;
-        }
-        baseArgs.push(`--output-args=${outputArgs}`);
-      }
-
-      baseArgs.push("--skip-drive-waiting");
-
       const tdPath = resolveTdPath(state.config.tdPath);
       const tdDir = path.dirname(tdPath);
-      
+
       const actualFfmpegPath = await ensureFfmpeg(tdPath, (msg) => {
-        updateTask(taskId, `Rendering Chat (${chatFile})`, msg, "running", false, [{ label: "Cancel", value: "cancel_render" }]);
+        pushRenderRunning(chatFile, `${segPrefix}${msg}`);
       });
-      
-      baseArgs.push("--ffmpeg-path", actualFfmpegPath);
 
-      // ChatRenderCLI extended options (v2.0-extended overlays, parallel jobs, Giphy, moderation & enriched chat flags)
-      const extendedArgs: string[] = [];
-      const jobsCount = cr.jobs !== undefined ? parseInt(String(cr.jobs), 10) : 0;
-      if (Number.isFinite(jobsCount) && jobsCount >= 0) {
-        extendedArgs.push("-j", jobsCount.toString());
+      const explicitTrimStart =
+        segment.trimStartSec !== undefined &&
+        segment.trimStartSec !== null &&
+        Number.isFinite(Number(segment.trimStartSec)) &&
+        Number(segment.trimStartSec) > 0
+          ? Number(segment.trimStartSec)
+          : null;
+      const explicitTrimEnd =
+        segment.trimEndSec !== undefined &&
+        segment.trimEndSec !== null &&
+        Number.isFinite(Number(segment.trimEndSec)) &&
+        Number(segment.trimEndSec) > 0
+          ? Number(segment.trimEndSec)
+          : null;
+      const effectiveEndSec =
+        explicitTrimEnd !== null
+          ? explicitTrimEnd
+          : exactRenderEndSec > 0
+          ? exactRenderEndSec
+          : null;
+
+      if (explicitTrimStart !== null || explicitTrimEnd !== null) {
+        addLog(
+          `[Render] Applying trim window for ${chatFile}: start=${explicitTrimStart ?? 0}s, end=${effectiveEndSec ?? "auto"}s.`
+        );
+      } else if (exactRenderEndSec > 0) {
+        addLog(`[Render] Bound chat render ending to exact VOD duration ${exactRenderEndSec}s.`);
       }
-      const cacheMb = cr.imageCacheMb !== undefined ? parseInt(String(cr.imageCacheMb), 10) : 256;
-      if (Number.isFinite(cacheMb) && cacheMb > 0 && cacheMb !== 256) {
-        extendedArgs.push("--image-cache-mb", cacheMb.toString());
+
+      const builtCli = buildChatRenderCliArgs({
+        subcommand: "chatrender",
+        inputPath: renderInputPath,
+        outputPath,
+        width: segment.width,
+        height: segment.height,
+        config: cr,
+        ffmpegPath: actualFfmpegPath,
+        containsVodChat,
+        isDebugLogLevel: getLogVerbosity() === "debug",
+        channelLogin,
+        streamerName: parsedInputChatData?.streamer?.name,
+        monitoredChannels: state.config.channels,
+        trimStartSec: explicitTrimStart,
+        trimEndSec: effectiveEndSec,
+      });
+
+      if (builtCli.dispersionMode === "smart") {
+        addLog(
+          `[Render] Smart Dispersion: ${builtCli.shouldUseDispersion ? "ENABLED (detected VOD chat messages)" : "DISABLED (pure live sub-second chat)"} for ${chatFile}.`
+        );
       }
-      extendedArgs.push(cr.giphy === false ? "--giphy=false" : "--giphy=true");
-      const gifMaxPct = cr.gifMaxHeightPercent !== undefined ? parseInt(String(cr.gifMaxHeightPercent), 10) : 33;
-      if (Number.isFinite(gifMaxPct) && gifMaxPct >= 5 && gifMaxPct <= 100 && gifMaxPct !== 33) {
-        extendedArgs.push("--gif-max-height-percent", gifMaxPct.toString());
+
+      const segWidth = builtCli.width;
+      const segHeight = builtCli.height;
+      const baseArgs = builtCli.baseArgs;
+      const extendedArgs = builtCli.extendedArgs;
+
+      // Resolve expected video duration and framerate for live FPS, speed (x), and ETA telemetry
+      const renderFramerate = Math.max(1, Math.min(240, Number(cr.framerate) || 60));
+      const renderCodecLabel = String(cr.codec || (format === "webm" ? "vp9" : "h264")).toLowerCase();
+      let targetRenderDurationSec =
+        effectiveEndSec !== null && effectiveEndSec > 0
+          ? Math.max(1, effectiveEndSec - (explicitTrimStart || 0))
+          : probedVideoDuration > 0
+          ? probedVideoDuration
+          : exactRenderEndSec;
+      if (targetRenderDurationSec <= 0 && parsedInputChatData) {
+        const videoLen = Number(parsedInputChatData?.video?.length || parsedInputChatData?.video?.end || 0);
+        if (Number.isFinite(videoLen) && videoLen > 0) {
+          targetRenderDurationSec = Math.max(1, videoLen - (explicitTrimStart || 0));
+        } else if (Array.isArray(parsedInputChatData.comments) && parsedInputChatData.comments.length > 0) {
+          const lastC = parsedInputChatData.comments[parsedInputChatData.comments.length - 1];
+          const off = Number(lastC?.content_offset_seconds || 0);
+          if (Number.isFinite(off) && off > 0) targetRenderDurationSec = Math.max(1, off - (explicitTrimStart || 0));
+        }
       }
+      lastRenderedDims = `${segWidth}×${segHeight}`;
+      lastRenderedCodec = renderCodecLabel;
+      lastRenderedTargetSec = targetRenderDurationSec;
+      lastRenderedFps = renderFramerate;
 
-      // Overlay Widget Modes
-      extendedArgs.push("--prediction-mode", cr.predictionMode || "StickyTop");
-      extendedArgs.push("--poll-mode", cr.pollMode || "StickyTop");
-      extendedArgs.push("--pinned-chat-mode", cr.pinnedChatMode || "StickyTop");
-      extendedArgs.push("--hype-train-mode", cr.hypeTrainMode || "ChatScroll");
-
-      // Moderation & Roomstate
-      extendedArgs.push("--moderation-mode", cr.moderationMode || "Strikethrough");
-      if (cr.moderationNotices === false) extendedArgs.push("--moderation-notices=false");
-      if (cr.clearAll === true) extendedArgs.push("--clear-all");
-      if (cr.roomstateNotices === false) extendedArgs.push("--roomstate-notices=false");
-
-      // Enriched Message Features
-      if (cr.replies === false) extendedArgs.push("--replies=false");
-      if (cr.firstChatter === false) extendedArgs.push("--first-chatter=false");
-      if (cr.announcements === false) extendedArgs.push("--announcements=false");
-      if (cr.raids === false) extendedArgs.push("--raids=false");
-      if (cr.channelPoints === false) extendedArgs.push("--channel-points=false");
-      if (cr.hypeChat === false) extendedArgs.push("--hype-chat=false");
-      if (cr.powerUps === false) extendedArgs.push("--power-ups=false");
-      if (cr.sharedChatBadge === false) extendedArgs.push("--shared-chat-badge=false");
-      
       let success = false;
       let renderAttempt = 1;
       let stripExtendedFlags = false;
+      let disableProgressFormatFlag = false;
+      let disableIpcControlFlag = false;
+      const cliSupportsIpc = await probeCliIpcControlSupport(tdPath);
+
+      const parseFfmpegTimeSec = (raw: string): number => {
+        const m = raw.trim().match(/^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/);
+        if (!m) return 0;
+        return parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+      };
+
+      const parseFfmpegSizeBytes = (valStr: string, unit: string): number => {
+        const n = parseFloat(valStr);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        const u = unit.toLowerCase();
+        if (u === "kib" || u === "kb" || u === "k") return Math.round(n * 1024);
+        if (u === "mib" || u === "mb" || u === "m") return Math.round(n * 1024 * 1024);
+        if (u === "gib" || u === "gb" || u === "g") return Math.round(n * 1024 * 1024 * 1024);
+        return Math.round(n);
+      };
 
       while (renderAttempt <= 3 && !success && !isTaskCancelled()) {
-        let currentArgs = stripExtendedFlags ? [...baseArgs] : [...baseArgs, ...extendedArgs];
+        const useIpcControl = cliSupportsIpc && !stripExtendedFlags && !disableIpcControlFlag;
+        const currentArgs = stripExtendedFlags
+          ? [...baseArgs]
+          : [
+              ...baseArgs,
+              ...extendedArgs,
+              ...(!disableProgressFormatFlag ? ["--progress-format", "ffmpeg"] : []),
+              ...(useIpcControl ? ["--ipc-control"] : []),
+            ];
         addLog(`[Render] Starting ${path.basename(tdPath)} for ${chatFile} (Attempt ${renderAttempt}/3)...`);
         addLog(`[Render CLI Command] ${tdPath} ${currentArgs.join(" ")}`);
 
@@ -1638,29 +2207,598 @@ export function buildFragments(message: string, emotesTag: string) {
              fs.writeFileSync(outputPath, ""); // Create placeholder to prevent duplicate renders
           } catch(e) {}
           
-          const child = spawn(tdPath, currentArgs, { cwd: tdDir });
+          const child = spawn(tdPath, currentArgs, {
+            cwd: tdDir,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
           state.activeProcesses[taskId] = child;
           let fullRenderOutput = "";
           let killedForRetry = false;
+          let stdoutLineBuf = "";
+          let stderrLineBuf = "";
 
-          // 45-minute execution timeout per render attempt
-          const RENDER_TIMEOUT_MS = 45 * 60 * 1000;
-          let isTimedOut = false;
-          let forceKillTimer: NodeJS.Timeout | null = null;
-          const timeoutTimer = setTimeout(() => {
-            isTimedOut = true;
-            addLog(`[Render Timeout] Chat renderer exceeded 45m timeout on ${chatFile} (attempt ${renderAttempt}). Terminating child process...`);
-            delete state.activeProcesses[taskId];
+          // Live render telemetry state (matches Compositor card format: % · fps · speed · Elapsed · ETA · size)
+          const processStartWallMs = Date.now();
+          let renderPhaseStartMs = 0;
+          let processPausedTotalMs = 0;
+          let pausedStartedAtMs = 0;
+          let lastActiveDetail = "Starting chat renderer...";
+          let lastActivePct: number | null = null;
+          let lastUiUpdateMs = 0;
+          let lastSizeCheckMs = 0;
+          let currentSizeBytes = 0;
+          let lastFfmpegStatsAtMs = 0;
+          let lastKnownStatusPct: number | null = null;
+          let directFps = 0;
+          let directFpsAtMs = 0;
+          let directSpeed = "";
+          let directSpeedAtMs = 0;
+          const progressSamples: Array<{ t: number; pct: number }> = [];
+          let pendingIpcTimer: NodeJS.Timeout | null = null;
+
+          const getCurrentPausedMs = (nowMs = Date.now()): number =>
+            processPausedTotalMs + (pausedStartedAtMs > 0 ? Math.max(0, nowMs - pausedStartedAtMs) : 0);
+
+          const sendIpcLine = (cmd: string): boolean => {
             try {
-              child.kill('SIGTERM');
-            } catch (e) {}
-            forceKillTimer = setTimeout(() => {
+              if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
+              child.stdin.write(`${cmd}\n`);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+
+          const controller: ActiveRenderController = {
+            renderTaskId: taskId,
+            pipelineTaskId,
+            child,
+            ipcSupported: useIpcControl,
+            ipcReady: false,
+            state: "running",
+            requestPause: async () => {
+              if (!controller.ipcSupported) {
+                return { ok: false, error: "ChatRenderCLI does not support --ipc-control" };
+              }
+              if (controller.state === "paused" || controller.state === "pausing") {
+                return { ok: true };
+              }
+              if (!sendIpcLine("PAUSE")) {
+                return { ok: false, error: "Unable to send PAUSE command to ChatRenderCLI stdin" };
+              }
+              controller.state = "pausing";
+              addLog(`[Render IPC] Sent PAUSE to ${path.basename(tdPath)} for ${chatFile}.`);
+              pushRenderRunning(chatFile, lastActiveDetail, {
+                status: "running",
+                canPause: true,
+                pauseDisabledReason: null,
+                pauseTransition: "pausing",
+                explicitPercent: lastActivePct,
+              });
+              if (pendingIpcTimer) clearTimeout(pendingIpcTimer);
+              pendingIpcTimer = setTimeout(() => {
+                if (controller.state === "pausing") {
+                  addLog(`[Render IPC] Timed out waiting for PAUSED acknowledgement from ${path.basename(tdPath)}. Reverting to running.`);
+                  controller.state = "running";
+                  pushRenderRunning(chatFile, lastActiveDetail, {
+                    status: "running",
+                    canPause: true,
+                    pauseDisabledReason: null,
+                    pauseTransition: null,
+                    explicitPercent: lastActivePct,
+                  });
+                }
+              }, 12_000);
+              return { ok: true };
+            },
+            requestResume: async () => {
+              if (controller.state === "running" || controller.state === "resuming") {
+                return { ok: true };
+              }
+              if (!sendIpcLine("RESUME")) {
+                return { ok: false, error: "Unable to send RESUME command to ChatRenderCLI stdin" };
+              }
+              controller.state = "resuming";
+              addLog(`[Render IPC] Sent RESUME to ${path.basename(tdPath)} for ${chatFile}.`);
+              pushRenderRunning(chatFile, lastActiveDetail, {
+                status: "paused",
+                canPause: true,
+                pauseDisabledReason: null,
+                pauseTransition: "resuming",
+                explicitPercent: lastActivePct,
+              });
+              if (pendingIpcTimer) clearTimeout(pendingIpcTimer);
+              pendingIpcTimer = setTimeout(() => {
+                if (controller.state === "resuming") {
+                  if (pausedStartedAtMs > 0) {
+                    processPausedTotalMs += Math.max(0, Date.now() - pausedStartedAtMs);
+                    pausedStartedAtMs = 0;
+                  }
+                  controller.state = "running";
+                  progressSamples.length = 0;
+                  pushRenderRunning(chatFile, lastActiveDetail, {
+                    status: "running",
+                    canPause: true,
+                    pauseDisabledReason: null,
+                    pauseTransition: null,
+                    pausedAt: null,
+                    explicitPercent: lastActivePct,
+                  });
+                  refreshPowerGuard();
+                }
+              }, 10_000);
+              return { ok: true };
+            },
+            requestCancel: () => {
+              if (pendingIpcTimer) {
+                clearTimeout(pendingIpcTimer);
+                pendingIpcTimer = null;
+              }
+              if (controller.ipcSupported) {
+                sendIpcLine("CANCEL");
+              }
+            },
+          };
+          activeRenderControllers.set(taskId, controller);
+
+          pushRenderRunning(chatFile, lastActiveDetail, {
+            status: "running",
+            canPause: useIpcControl,
+            pauseDisabledReason: useIpcControl
+              ? null
+              : "Requires ChatRenderCLI --ipc-control support (Pause Queue still works)",
+            pauseTransition: null,
+            pausedAt: null,
+          });
+
+          const buildPrefixParts = (): string[] => {
+            const prefixParts: string[] = [];
+            if (segments.length > 1) prefixParts.push(`[${i + 1}/${segments.length}]`);
+            if (renderAttempt > 1) prefixParts.push(`Retry ${renderAttempt}`);
+            return prefixParts;
+          };
+
+          const readOutputSizeThrottled = (now: number): number => {
+            if (now - lastSizeCheckMs >= 1000) {
+              lastSizeCheckMs = now;
               try {
-                child.kill('SIGKILL');
-              } catch (e) {}
-            }, 3000);
-            resolveRender(false);
-          }, RENDER_TIMEOUT_MS);
+                if (fs.existsSync(outputPath)) {
+                  const sz = fs.statSync(outputPath).size;
+                  if (sz > 0) currentSizeBytes = sz;
+                }
+              } catch {}
+            }
+            return currentSizeBytes;
+          };
+
+          const formatFfmpegStatsProgress = (line: string): string | null => {
+            const timeMatch = line.match(/\btime=\s*(\d+:\d{2}:\d{2}(?:\.\d+)?)/i);
+            const fpsMatch = line.match(/\bfps=\s*(\d+(?:\.\d+)?)/i);
+            const speedMatch = line.match(/\bspeed=\s*(\d+(?:\.\d+)?)x/i);
+            const sizeMatch = line.match(/\bsize=\s*(\d+(?:\.\d+)?)\s*(KiB|kB|KB|MiB|MB|GiB|GB|B)\b/i);
+
+            if (!timeMatch && !fpsMatch && !speedMatch) return null;
+
+            const outTimeSec = timeMatch ? parseFfmpegTimeSec(timeMatch[1]) : 0;
+            const fpsVal = fpsMatch ? Math.round(parseFloat(fpsMatch[1])) : 0;
+            const speedNum = speedMatch ? parseFloat(speedMatch[1]) : 0;
+            const parsedSizeBytes = sizeMatch ? parseFfmpegSizeBytes(sizeMatch[1], sizeMatch[2]) : 0;
+
+            if (fpsVal > 0) {
+              directFps = fpsVal;
+              directFpsAtMs = Date.now();
+            }
+            if (Number.isFinite(speedNum) && speedNum > 0) {
+              directSpeed = `${speedNum.toFixed(1)}x`;
+              directSpeedAtMs = Date.now();
+            }
+            if (parsedSizeBytes > 0) {
+              currentSizeBytes = parsedSizeBytes;
+            }
+
+            let pct: number | null = null;
+            if (targetRenderDurationSec > 0 && outTimeSec > 0) {
+              pct = Math.min(99.9, Math.max(0, (outTimeSec / targetRenderDurationSec) * 100));
+            } else if (lastKnownStatusPct !== null) {
+              pct = lastKnownStatusPct;
+            }
+
+            const etaSec =
+              targetRenderDurationSec > 0 && Number.isFinite(speedNum) && speedNum > 0.05
+                ? Math.max(0, (targetRenderDurationSec - outTimeSec) / speedNum)
+                : 0;
+
+            const nowMs = Date.now();
+            const elapsedSec = Math.max(0, (nowMs - processStartWallMs - getCurrentPausedMs(nowMs)) / 1000);
+            const parts: string[] = [...buildPrefixParts()];
+            if (pct !== null) parts.push(`${pct.toFixed(1)}%`);
+            if (fpsVal > 0) parts.push(`${fpsVal} fps`);
+            if (Number.isFinite(speedNum) && speedNum > 0.05) parts.push(`${speedNum.toFixed(1)}x`);
+            if (elapsedSec >= 1) parts.push(`Elapsed ${formatRenderDurationShort(elapsedSec)}`);
+            if (etaSec >= 1) parts.push(`ETA ${formatRenderDurationShort(etaSec)}`);
+            if (currentSizeBytes > 0) parts.push(formatRenderSizeShort(currentSizeBytes));
+            return parts.length > 0 ? parts.join(" · ") : null;
+          };
+
+          const formatRenderStatusProgress = (rawStatus: string): string => {
+            const now = Date.now();
+            const prefixParts = buildPrefixParts();
+
+            const pctMatch = rawStatus.match(/(\d+(?:\.\d+)?)\s*%/);
+            const pct = pctMatch ? Math.min(99.9, Math.max(0, parseFloat(pctMatch[1]))) : null;
+            const isMainRenderPhase = /^rendering\b/i.test(rawStatus.trim());
+            if (isMainRenderPhase && pct !== null) {
+              lastKnownStatusPct = pct;
+            }
+
+            if (isMainRenderPhase && pct !== null) {
+              if (renderPhaseStartMs === 0) {
+                renderPhaseStartMs = now;
+              }
+              const lastSample = progressSamples[progressSamples.length - 1];
+              if (!lastSample || pct !== lastSample.pct || now - lastSample.t >= 2000) {
+                progressSamples.push({ t: now, pct });
+                while (progressSamples.length > 2 && now - progressSamples[0].t > 30000) {
+                  progressSamples.shift();
+                }
+              }
+
+              const totalElapsedSec = Math.max(0.1, (now - renderPhaseStartMs - getCurrentPausedMs(now)) / 1000);
+              let pctPerSec = 0;
+              if (progressSamples.length >= 2) {
+                const oldest = progressSamples[0];
+                const dt = (now - oldest.t) / 1000;
+                const dp = pct - oldest.pct;
+                if (dt >= 2 && dp > 0.05) {
+                  pctPerSec = dp / dt;
+                }
+              }
+              if (pctPerSec <= 0 && totalElapsedSec >= 1.5 && pct > 0.1) {
+                pctPerSec = pct / totalElapsedSec;
+              }
+
+              const useDirectSpeed = directSpeed && now - directSpeedAtMs < 6000;
+              const useDirectFps = directFps > 0 && now - directFpsAtMs < 6000;
+
+              let speedNum = 0;
+              if (useDirectSpeed) {
+                const parsed = parseFloat(directSpeed.replace(/x$/i, ""));
+                if (Number.isFinite(parsed) && parsed > 0) speedNum = parsed;
+              } else if (pctPerSec > 0 && targetRenderDurationSec > 0) {
+                speedNum = (pctPerSec / 100) * targetRenderDurationSec;
+              }
+
+              const estFps = useDirectFps
+                ? directFps
+                : speedNum > 0
+                ? Math.round(speedNum * renderFramerate)
+                : 0;
+
+              const etaSec =
+                pctPerSec > 0 && pct < 100
+                  ? Math.max(0, (100 - pct) / pctPerSec)
+                  : 0;
+
+              const sizeBytes = readOutputSizeThrottled(now);
+              const elapsedSec = Math.max(0, (now - processStartWallMs - getCurrentPausedMs(now)) / 1000);
+
+              const parts: string[] = [...prefixParts];
+              parts.push(`${pct.toFixed(1)}%`);
+              if (estFps > 0) parts.push(`${estFps} fps`);
+              if (speedNum > 0.05) parts.push(`${speedNum.toFixed(1)}x`);
+              if (elapsedSec >= 1) parts.push(`Elapsed ${formatRenderDurationShort(elapsedSec)}`);
+              if (etaSec >= 1) parts.push(`ETA ${formatRenderDurationShort(etaSec)}`);
+              if (sizeBytes > 0) parts.push(formatRenderSizeShort(sizeBytes));
+              return parts.join(" · ");
+            }
+
+            // Non-rendering phases (e.g. Fetching Emotes, Combining Video Parts, Finalizing)
+            const cleanedPhase = rawStatus
+              .replace(/\s*\d+(?:\.\d+)?\s*%\s*$/, "")
+              .replace(/\s+/g, " ")
+              .trim();
+            const elapsedSec = Math.max(0, (now - processStartWallMs - getCurrentPausedMs(now)) / 1000);
+            const parts: string[] = [...prefixParts];
+            if (cleanedPhase) parts.push(cleanedPhase);
+            if (pct !== null) parts.push(`${pct.toFixed(1)}%`);
+            if (elapsedSec >= 1) parts.push(`Elapsed ${formatRenderDurationShort(elapsedSec)}`);
+            return parts.join(" · ") || rawStatus;
+          };
+
+          // Pause-aware 45-minute active execution timeout per render attempt
+          const RENDER_TIMEOUT_MS = 45 * 60 * 1000;
+          let activeRuntimeMs = 0;
+          let lastRuntimeTickMs = Date.now();
+          let isTimedOut = false;
+          let childClosed = false;
+          const closeWaiters: Array<() => void> = [];
+          const markChildClosed = () => {
+            if (childClosed) return;
+            childClosed = true;
+            while (closeWaiters.length > 0) {
+              const fn = closeWaiters.shift();
+              try { fn?.(); } catch {}
+            }
+          };
+          const waitForChildClose = (maxWaitMs: number): Promise<boolean> => {
+            if (childClosed || child.exitCode !== null) {
+              markChildClosed();
+              return Promise.resolve(true);
+            }
+            return new Promise<boolean>((resolveWait) => {
+              let settled = false;
+              const onClosed = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolveWait(true);
+              };
+              const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                const idx = closeWaiters.indexOf(onClosed);
+                if (idx >= 0) closeWaiters.splice(idx, 1);
+                resolveWait(childClosed || child.exitCode !== null);
+              }, maxWaitMs);
+              closeWaiters.push(onClosed);
+            });
+          };
+          const terminateChildTreeAndWait = async (): Promise<void> => {
+            const pid = child.pid;
+            if (controller.ipcSupported && !childClosed) {
+              // Send CANCEL first without SIGTERM so ChatRenderCLI can cleanly stop its own child FFmpeg workers.
+              sendIpcLine("CANCEL");
+              await waitForChildClose(3000);
+            }
+            if (!childClosed && pid) {
+              await forceKillProcessTree(pid);
+              await waitForChildClose(3000);
+            } else if (!childClosed) {
+              try { child.kill('SIGKILL'); } catch {}
+              await waitForChildClose(1500);
+            }
+          };
+          const timeoutWatchdog = setInterval(() => {
+            const now = Date.now();
+            const delta = Math.max(0, now - lastRuntimeTickMs);
+            lastRuntimeTickMs = now;
+            if (controller.state === "paused") return;
+            activeRuntimeMs += delta;
+            if (activeRuntimeMs >= RENDER_TIMEOUT_MS) {
+              clearInterval(timeoutWatchdog);
+              isTimedOut = true;
+              addLog(`[Render Timeout] Chat renderer exceeded 45m active timeout on ${chatFile} (attempt ${renderAttempt}). Terminating full process tree before retry...`);
+              delete state.activeProcesses[taskId];
+              activeRenderControllers.delete(taskId);
+              void terminateChildTreeAndWait()
+                .catch(() => {})
+                .finally(() => {
+                  resolveRender(false);
+                });
+            }
+          }, 5000);
+
+          const handleCtrlLine = (ctrlBody: string) => {
+            if (ctrlBody.startsWith("READY")) {
+              controller.ipcReady = true;
+              addLog(`[Render IPC] ${path.basename(tdPath)} acknowledged cooperative pause/resume (${ctrlBody}).`, "debug");
+              return;
+            }
+            if (ctrlBody.startsWith("STATE PAUSING")) {
+              controller.state = "pausing";
+              const reasonMatch = ctrlBody.match(/reason=([^\s]+)/i);
+              const reasonLabel = reasonMatch ? reasonMatch[1].replace(/_/g, " ") : "safe boundary";
+              pushRenderRunning(chatFile, `Pausing after ${reasonLabel}...`, {
+                status: "running",
+                canPause: true,
+                pauseDisabledReason: null,
+                pauseTransition: "pausing",
+                explicitPercent: lastActivePct,
+              });
+              return;
+            }
+            if (ctrlBody.startsWith("STATE PAUSED")) {
+              if (pendingIpcTimer) {
+                clearTimeout(pendingIpcTimer);
+                pendingIpcTimer = null;
+              }
+              controller.state = "paused";
+              const now = Date.now();
+              if (pausedStartedAtMs === 0) pausedStartedAtMs = now;
+              const pausedSummary =
+                lastActivePct !== null
+                  ? `Paused at ${lastActivePct.toFixed(1)}% · CPU idle`
+                  : "Paused · CPU idle";
+              addLog(`[Render IPC] Chat render PAUSED cleanly for ${chatFile} (${ctrlBody}).`);
+              pushRenderRunning(chatFile, pausedSummary, {
+                status: "paused",
+                canPause: true,
+                pauseDisabledReason: null,
+                pauseTransition: null,
+                pausedAt: now,
+                explicitPercent: lastActivePct,
+              });
+              refreshPowerGuard();
+              return;
+            }
+            if (ctrlBody.startsWith("STATE RUNNING")) {
+              if (pendingIpcTimer) {
+                clearTimeout(pendingIpcTimer);
+                pendingIpcTimer = null;
+              }
+              const now = Date.now();
+              if (pausedStartedAtMs > 0) {
+                processPausedTotalMs += Math.max(0, now - pausedStartedAtMs);
+                pausedStartedAtMs = 0;
+              }
+              controller.state = "running";
+              lastRuntimeTickMs = now;
+              progressSamples.length = 0;
+              addLog(`[Render IPC] Chat render RESUMED for ${chatFile}.`);
+              pushRenderRunning(chatFile, lastActiveDetail, {
+                status: "running",
+                canPause: true,
+                pauseDisabledReason: null,
+                pauseTransition: null,
+                pausedAt: null,
+                explicitPercent: lastActivePct,
+              });
+              refreshPowerGuard();
+              return;
+            }
+            if (ctrlBody.startsWith("ERROR")) {
+              if (pendingIpcTimer) {
+                clearTimeout(pendingIpcTimer);
+                pendingIpcTimer = null;
+              }
+              const errMsg = ctrlBody.slice("ERROR".length).trim() || "Unknown IPC error";
+              addLog(`[Render IPC] Warning from ${path.basename(tdPath)}: ${errMsg}`);
+              const wasPaused = pausedStartedAtMs > 0;
+              controller.state = wasPaused ? "paused" : "running";
+              pushRenderRunning(chatFile, lastActiveDetail, {
+                status: wasPaused ? "paused" : "running",
+                canPause: true,
+                pauseDisabledReason: null,
+                pauseTransition: null,
+                explicitPercent: lastActivePct,
+              });
+            }
+          };
+
+          const handleStdoutLine = (rawLine: string) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed) return;
+
+            if (trimmed.startsWith("[CTRL] ")) {
+              handleCtrlLine(trimmed.slice("[CTRL] ".length).trim());
+              return;
+            }
+
+            if (controller.state === "paused") return;
+
+            // Opportunistically capture live FFmpeg fps / speed if CLI logs them on stdout
+            const fpsMatch = trimmed.match(/\bfps=\s*(\d+(?:\.\d+)?)/i);
+            if (fpsMatch) {
+              const f = parseFloat(fpsMatch[1]);
+              if (Number.isFinite(f) && f > 0) {
+                directFps = Math.round(f);
+                directFpsAtMs = Date.now();
+              }
+            }
+            const speedMatch = trimmed.match(/\bspeed=\s*(\d+(?:\.\d+)?x)/i);
+            if (speedMatch) {
+              directSpeed = speedMatch[1];
+              directSpeedAtMs = Date.now();
+            }
+
+            const statusMatch = trimmed.match(/\[STATUS\] - (.*)/);
+            if (statusMatch) {
+              const now = Date.now();
+              const isMainRender = /^rendering\b/i.test(statusMatch[1].trim());
+              // While live aggregated FFmpeg stderr stats are actively flowing, let stderr drive the
+              // main rendering phase card (still keep non-render phases like Combining Video Parts instant).
+              if (isMainRender && now - lastFfmpegStatsAtMs < 3000) {
+                const pctM = statusMatch[1].match(/(\d+(?:\.\d+)?)\s*%/);
+                if (pctM) lastKnownStatusPct = Math.min(99.9, Math.max(0, parseFloat(pctM[1])));
+                return;
+              }
+              if (!isMainRender || now - lastUiUpdateMs >= 600) {
+                lastUiUpdateMs = now;
+                const formatted = formatRenderStatusProgress(statusMatch[1]);
+                lastActiveDetail = formatted;
+                lastActivePct = parseRenderPercent(formatted);
+                pushRenderRunning(chatFile, formatted, {
+                  status: "running",
+                  canPause: controller.ipcSupported,
+                  pauseTransition: controller.state === "pausing" ? "pausing" : null,
+                  explicitPercent: lastActivePct,
+                });
+              }
+            } else {
+              // Classify explicit CLI log-level prefixes FIRST so non-fatal [VERBOSE]/[INFO]/[FFMPEG]/[DEBUG]
+              // lines are never misidentified as errors or used to abort/retry an active render.
+              const isExplicitVerboseOrInfo = /^\[(?:VERBOSE|INFO|FFMPEG|DEBUG)\]/i.test(trimmed);
+              const isExplicitError = /^\[(?:ERROR|FATAL)\]/i.test(trimmed);
+              const isExplicitWarning = /^\[(?:WARNING|WARN)\]/i.test(trimmed);
+              const lower = trimmed.toLowerCase();
+
+              if (isExplicitVerboseOrInfo) {
+                addLog(`[Render Debug] ${trimmed}`, "debug");
+              } else if (isExplicitError) {
+                addLog(`[Render] ${trimmed}`);
+                if (lower.includes('emote') && renderAttempt < 3 && !killedForRetry && !isTaskCancelled()) {
+                  addLog(`[Render] Aborting attempt ${renderAttempt} due to emote fetch error.`);
+                  killedForRetry = true;
+                  void terminateChildTreeAndWait();
+                }
+              } else if (isExplicitWarning) {
+                addLog(`[Render] ${trimmed}`);
+              } else {
+                const isUnprefixedFatal =
+                  lower.includes('exception') ||
+                  lower.includes('traceback') ||
+                  lower.includes('fatal') ||
+                  lower.includes('panic') ||
+                  lower.includes('unhandled') ||
+                  lower.includes('error:');
+                if (isUnprefixedFatal) {
+                  addLog(`[Render] ${trimmed}`);
+                } else {
+                  addLog(`[Render Debug] ${trimmed}`, "debug");
+                }
+              }
+            }
+          };
+
+          const handleStderrLine = (rawLine: string) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed) return;
+            if (controller.state === "paused") return;
+
+            // Detect ChatRenderCLI --progress-format ffmpeg aggregated stats lines:
+            // frame=12345 fps=182.4 q=-0.0 size= 12056KiB time=00:03:25.75 bitrate= 480.2kbits/s speed=3.04x
+            const isAggregatedFfmpegStats =
+              /\bframe=\s*\d+/i.test(trimmed) && /\btime=\s*\d+:\d{2}:\d{2}/i.test(trimmed);
+
+            if (isAggregatedFfmpegStats) {
+              const now = Date.now();
+              lastFfmpegStatsAtMs = now;
+              const formatted = formatFfmpegStatsProgress(trimmed);
+              if (formatted && now - lastUiUpdateMs >= 500) {
+                lastUiUpdateMs = now;
+                lastActiveDetail = formatted;
+                lastActivePct = parseRenderPercent(formatted);
+                pushRenderRunning(chatFile, formatted, {
+                  status: "running",
+                  canPause: controller.ipcSupported,
+                  pauseTransition: controller.state === "pausing" ? "pausing" : null,
+                  explicitPercent: lastActivePct,
+                });
+              }
+              return;
+            }
+
+            fullRenderOutput += `${trimmed}\n`;
+            if (fullRenderOutput.length > 500000) {
+              fullRenderOutput = fullRenderOutput.slice(-500000);
+            }
+            addLog(`[Render Stderr] ${trimmed}`);
+          };
+
+          const cleanupRenderRun = () => {
+            clearInterval(timeoutWatchdog);
+            if (pendingIpcTimer) {
+              clearTimeout(pendingIpcTimer);
+              pendingIpcTimer = null;
+            }
+            if (pausedStartedAtMs > 0) {
+              processPausedTotalMs += Math.max(0, Date.now() - pausedStartedAtMs);
+              pausedStartedAtMs = 0;
+            }
+            batchPausedTotalMs += processPausedTotalMs;
+            delete state.activeProcesses[taskId];
+            activeRenderControllers.delete(taskId);
+          };
 
           child.stdout?.on('data', (data: any) => {
             if (isTaskCancelled() || isTimedOut) return;
@@ -1669,65 +2807,27 @@ export function buildFragments(message: string, emotesTag: string) {
             if (fullRenderOutput.length > 500000) {
               fullRenderOutput = fullRenderOutput.slice(-500000);
             }
-            
-            const lines = output.split(/\r?\n/);
+            stdoutLineBuf += output;
+            const lines = stdoutLineBuf.split(/\r?\n/);
+            stdoutLineBuf = lines.pop() ?? "";
             for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed) continue;
-
-              const statusMatch = trimmed.match(/\[STATUS\] - (.*)/);
-              if (statusMatch) {
-                updateTask(taskId, `Rendering Chat (${chatFile})`, `[${i+1}/${segments.length}] A${renderAttempt}: ${statusMatch[1]}`, "running", false, [{ label: "Cancel", value: "cancel_render" }]);
-              } else {
-                const lower = trimmed.toLowerCase();
-                const isDiagnosticOrError = trimmed.includes('[ERROR]') ||
-                  trimmed.includes('[WARNING]') ||
-                  trimmed.includes('[FATAL]') ||
-                  trimmed.includes('[DEBUG]') ||
-                  lower.includes('error') ||
-                  lower.includes('warn') ||
-                  lower.includes('exception') ||
-                  lower.includes('traceback') ||
-                  lower.includes('fatal') ||
-                  lower.includes('fail') ||
-                  lower.includes('panic') ||
-                  lower.includes('unhandled');
-
-                if (isDiagnosticOrError) {
-                  // Forward error, warning, and diagnostic messages to system log immediately
-                  addLog(`[Render] ${trimmed}`);
-                  
-                  if (lower.includes('emote') && renderAttempt < 3 && !killedForRetry && !isTaskCancelled()) {
-                    addLog(`[Render] Aborting attempt ${renderAttempt} due to emote fetch failure.`);
-                    killedForRetry = true;
-                    child.kill();
-                  }
-                }
-              }
+              handleStdoutLine(line);
             }
           });
 
           child.stderr?.on('data', (data: any) => {
             if (isTaskCancelled() || isTimedOut) return;
-            const msg = data.toString();
-            fullRenderOutput += msg;
-            if (fullRenderOutput.length > 500000) {
-              fullRenderOutput = fullRenderOutput.slice(-500000);
-            }
-            
-            const lines = msg.split(/\r?\n/);
+            stderrLineBuf += data.toString();
+            const lines = stderrLineBuf.split(/\r?\n|\r/);
+            stderrLineBuf = lines.pop() ?? "";
             for (const line of lines) {
-              const trimmed = line.trim();
-              if (trimmed) {
-                addLog(`[Render Stderr] ${trimmed}`);
-              }
+              handleStderrLine(line);
             }
           });
 
           child.on('error', (err: any) => {
-            clearTimeout(timeoutTimer);
-            if (forceKillTimer) clearTimeout(forceKillTimer);
-            delete state.activeProcesses[taskId];
+            markChildClosed();
+            cleanupRenderRun();
             if (isTimedOut) return;
             if (isTaskCancelled()) {
               resolveRender(false);
@@ -1738,9 +2838,10 @@ export function buildFragments(message: string, emotesTag: string) {
           });
 
           child.on('close', (code: number | null) => {
-            clearTimeout(timeoutTimer);
-            if (forceKillTimer) clearTimeout(forceKillTimer);
-            delete state.activeProcesses[taskId];
+            markChildClosed();
+            cleanupRenderRun();
+            if (stdoutLineBuf.trim()) handleStdoutLine(stdoutLineBuf);
+            if (stderrLineBuf.trim()) handleStderrLine(stderrLineBuf);
             if (isTimedOut) return;
             if (isTaskCancelled()) {
               resolveRender(false);
@@ -1756,13 +2857,19 @@ export function buildFragments(message: string, emotesTag: string) {
               if (completeOutput) {
                 addLog(`[Render Complete Output]\n${completeOutput}`);
                 const lowerOut = completeOutput.toLowerCase();
-                if (!stripExtendedFlags && (lowerOut.includes('unrecognized') || lowerOut.includes('unknown option') || lowerOut.includes('is unknown'))) {
+                if (!disableIpcControlFlag && lowerOut.includes('ipc-control')) {
+                  disableIpcControlFlag = true;
+                  addLog(`[Render] ChatRenderCLI binary rejected --ipc-control. Retrying without cooperative pause flag...`);
+                } else if (!disableProgressFormatFlag && lowerOut.includes('progress-format')) {
+                  disableProgressFormatFlag = true;
+                  addLog(`[Render] ChatRenderCLI binary does not support --progress-format. Retrying with default progress format...`);
+                } else if (!stripExtendedFlags && (lowerOut.includes('unrecognized') || lowerOut.includes('unknown option') || lowerOut.includes('is unknown'))) {
                   stripExtendedFlags = true;
                   addLog(`[Render] Detected legacy TwitchDownloaderCLI without ChatRenderCLI flags. Retrying with standard compatibility flags...`);
                 }
               }
               if (renderAttempt >= 3) {
-                updateTask(taskId, `Render Failed (${chatFile})`, `Exited with code ${code}`, "error", true, [{ label: "Close", value: "dismiss" }]);
+                pushRenderError(chatFile, `Exited with code ${code}`);
               }
               resolveRender(false);
             } else {
@@ -1801,16 +2908,119 @@ export function buildFragments(message: string, emotesTag: string) {
       }
 
       if (!success) {
-        return; // Stop processing further segments if one fails
+        return completedRenderedSegments; // Stop processing further segments if one fails
+      }
+
+      // Post-render duration verification against corresponding VOD container
+      if (fs.existsSync(outputPath)) {
+        completedRenderedSegments.push({
+          chatJsonFilename: chatFile,
+          renderedChatPath: outputPath,
+        });
+        try {
+          totalRenderedBytes += (await fs.promises.stat(outputPath)).size;
+        } catch (_) {}
+        try {
+          const renderedDur = await getVideoDurationSeconds(outputPath, state.config.tdPath);
+          if (renderedDur > 0 && lastRenderedTargetSec <= 0) {
+            lastRenderedTargetSec = renderedDur;
+          }
+          if (renderedDur > 0 && probedVideoDuration > 0) {
+            const delta = renderedDur - probedVideoDuration;
+            addLog(
+              `[Render] Verified output duration for ${path.basename(outputPath)}: ${renderedDur.toFixed(2)}s vs VOD ${probedVideoDuration.toFixed(2)}s (delta: ${delta >= 0 ? "+" : ""}${delta.toFixed(2)}s).`
+            );
+          } else if (renderedDur > 0) {
+            addLog(
+              `[Render] Verified output duration for ${path.basename(outputPath)}: ${renderedDur.toFixed(2)}s.`
+            );
+          }
+        } catch (_) {}
       }
     }
 
     if (isTaskCancelled()) {
       cancelledRenderTaskIds.delete(taskId);
-      return;
+      return [];
     }
 
-    if (state.activeTasks[taskId] && !state.activeTasks[taskId].cancelled) {
+    if (hasPipelineTask(pipelineTaskId)) {
+      const remainingRenders = Object.values(state.activeTasks).filter(
+        (t) => t.id !== pipelineTaskId && (t.id.startsWith('render_') || t.activeRenderTaskId) && t.status === 'running'
+      );
+      const otherJobsMsg = remainingRenders.length > 0 ? ` (${remainingRenders.length} other render task${remainingRenders.length === 1 ? '' : 's'} remaining)` : '';
+
+      if (segments.length === 1) {
+        addLog(`[Render] Chat render complete: ${segments[0].filename}.${otherJobsMsg}`);
+      } else {
+        addLog(`[Render] Chat renders complete for ${segments.length} files (${channelLogin}): ${segments.map(s => s.filename).join(', ')}.${otherJobsMsg}`);
+      }
+
+      const elapsedSec = Math.max(0.1, (Date.now() - batchStartWallMs - batchPausedTotalMs) / 1000);
+      const summaryParts: string[] = [];
+      if (totalRenderedBytes > 0) summaryParts.push(formatRenderSizeShort(totalRenderedBytes));
+      if (segments.length === 1 && lastRenderedDims) {
+        summaryParts.push(`${lastRenderedDims} ${lastRenderedCodec || "vp9"}`);
+      } else if (segments.length > 1) {
+        summaryParts.push(`${segments.length} files`);
+      }
+      if (elapsedSec > 0) summaryParts.push(formatRenderDurationShort(elapsedSec));
+      if (segments.length === 1 && lastRenderedTargetSec > 0 && elapsedSec > 0.5) {
+        const avgSpeed = lastRenderedTargetSec / elapsedSec;
+        const avgFps = Math.round(avgSpeed * lastRenderedFps);
+        summaryParts.push(`${avgFps} fps (${avgSpeed.toFixed(1)}x)`);
+      }
+      const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : `Saved to ${folderPath}`;
+
+      const hasPairedVideo = completedRenderedSegments.some((seg) => {
+        const stem = seg.chatJsonFilename.replace(/\.json$/i, "");
+        return (
+          fs.existsSync(path.join(folderPath, `${stem}.mp4`)) ||
+          fs.existsSync(path.join(folderPath, `${stem}.ts`))
+        );
+      });
+
+      const fallbackDurationPatch =
+        !state.activeTasks[pipelineTaskId]?.segmentDurationSec && lastRenderedTargetSec > 0
+          ? { segmentDurationSec: lastRenderedTargetSec }
+          : {};
+
+      if (willTryAutoComposite && completedRenderedSegments.length > 0 && hasPairedVideo) {
+        updatePipelineStage(
+          pipelineTaskId,
+          "chat_render",
+          { status: "success", detail: summaryText, percent: 100 },
+          {
+            status: "running",
+            activeRenderTaskId: null,
+            canPause: null,
+            pauseDisabledReason: null,
+            pauseTransition: null,
+            ...fallbackDurationPatch,
+          }
+        );
+      } else {
+        updatePipelineStage(
+          pipelineTaskId,
+          "chat_render",
+          { status: "success", detail: summaryText, percent: 100 },
+          {
+            status: "success",
+            actionRequired: false,
+            activeRenderTaskId: null,
+            canPause: null,
+            pauseDisabledReason: null,
+            pauseTransition: null,
+            removePendingStagesAfter: "chat_render",
+            ...fallbackDurationPatch,
+            actions: [
+              ...(hasPairedVideo ? [{ label: "Open Compositor", value: "open_compositor" }] : []),
+              { label: "Open Folder", value: "open_folder" },
+            ],
+          }
+        );
+      }
+    } else if (state.activeTasks[taskId] && !state.activeTasks[taskId].cancelled) {
       const remainingRenders = Object.values(state.activeTasks).filter(t => t.id !== taskId && t.id.startsWith('render_') && t.status === 'running');
       const otherJobsMsg = remainingRenders.length > 0 ? ` (${remainingRenders.length} other render task${remainingRenders.length === 1 ? '' : 's'} remaining)` : '';
 
@@ -1820,14 +3030,39 @@ export function buildFragments(message: string, emotesTag: string) {
         addLog(`[Render] Chat renders complete for ${segments.length} files (${channelLogin}): ${segments.map(s => s.filename).join(', ')}.${otherJobsMsg}`);
       }
 
+      const elapsedSec = Math.max(0.1, (Date.now() - batchStartWallMs - batchPausedTotalMs) / 1000);
       const completedLabel = segments.length === 1 ? segments[0].filename : `${segments.length} files`;
-      updateTask(taskId, `Chat Rendered (${completedLabel})`, `Saved to ${folderPath}`, "success", false, [
+      const summaryParts: string[] = [];
+      if (totalRenderedBytes > 0) {
+        summaryParts.push(formatRenderSizeShort(totalRenderedBytes));
+      }
+      if (segments.length === 1 && lastRenderedDims) {
+        summaryParts.push(`${lastRenderedDims} ${lastRenderedCodec || "vp9"}`);
+      } else if (segments.length > 1) {
+        summaryParts.push(`${segments.length} files`);
+      }
+      if (elapsedSec > 0) {
+        summaryParts.push(formatRenderDurationShort(elapsedSec));
+      }
+      if (segments.length === 1 && lastRenderedTargetSec > 0 && elapsedSec > 0.5) {
+        const avgSpeed = lastRenderedTargetSec / elapsedSec;
+        const avgFps = Math.round(avgSpeed * lastRenderedFps);
+        summaryParts.push(`${avgFps} fps (${avgSpeed.toFixed(1)}x)`);
+      }
+      const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : `Saved to ${folderPath}`;
+
+      updateTask(taskId, `Chat Rendered: ${completedLabel}`, summaryText, "success", false, [
+        { label: "Open Compositor", value: "open_compositor" },
         { label: "Open Folder", value: "open_folder" },
-        { label: "Close", value: "dismiss" }
       ]);
       state.activeTasks[taskId].folderPath = folderPath;
+      state.activeTasks[taskId].channelLogin = channelLogin;
+      if (segments.length === 1 && lastRenderedTargetSec > 0) {
+        state.activeTasks[taskId].segmentDurationSec = lastRenderedTargetSec;
+      }
     }
     cancelledRenderTaskIds.delete(taskId);
+    return completedRenderedSegments;
   }
 
   export async function startManualChatRender(filePath: string, customWidth?: number, customHeight?: number) {
@@ -1851,7 +3086,7 @@ export function buildFragments(message: string, emotesTag: string) {
     const height = customHeight || resolvedProfile.height;
 
     addLog(`[Manual Render] Initiating manual render for ${filePath} (${width}x${height}${resolvedProfile.isCustomProfile ? ` via profile "${resolvedProfile.matchedProfile}"` : ''})...`);
-    return startChatRenderMultiple(channelLogin, folderPath, [{ filename, width, height }]);
+    return startChatRenderMultiple(channelLogin, folderPath, [{ filename, width, height }], { autoCompositeOverride: false });
   }
 
 export function flushPendingChatWrites(session: any) {
@@ -1898,7 +3133,8 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
     }
 
     addLog(`[Chat] Starting live chat recording for ${channelLogin} (append-only journal + Hermes overlays)...`);
-    const dateStr = startTime.split('T')[0];
+    const folderDateMatch = folderPath.match(/_(\d{4}-\d{2}-\d{2})_/);
+    const dateStr = folderDateMatch ? folderDateMatch[1] : formatLocalDateYYYYMMDD(startTime);
     const chatFilePath = path.join(folderPath, `chat_${dateStr}.json`);
     const commentsJournalPath = getCommentsJournalPath(chatFilePath);
 
@@ -1986,13 +3222,8 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
       state.activeDownloadSessions[channelLogin].eventsWritten = recoveredEventsCount;
     }
 
-    let thirdPartyEmotes: any[] = [];
-    try {
-      thirdPartyEmotes = await fetchThirdPartyEmotes(twitchId);
-    } catch (e) {
-      addLog(`[Chat] Non-fatal error fetching some 3rd party emotes.`);
-    }
-
+    // Third-party BTTV/FFZ/7TV emotes are resolved from cache/CDN by ChatRenderCLI directly;
+    // do not dump dataless metadata stubs into embeddedData.thirdParty.
     const headerObj = normalizeTwitchDownloaderSchema(
       {},
       {
@@ -2003,12 +3234,11 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
         createdAt: startTime,
         gameName: state.activeDownloadSessions[channelLogin]?.currentGame || "",
         durationSec: 0,
-        thirdPartyEmotes,
       }
     );
 
     if (state.activeDownloadSessions[channelLogin]) {
-      state.activeDownloadSessions[channelLogin].thirdPartyEmotes = thirdPartyEmotes;
+      state.activeDownloadSessions[channelLogin].thirdPartyEmotes = [];
       state.activeDownloadSessions[channelLogin].twitchId = twitchId;
     }
 
@@ -2899,7 +4129,7 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
         // Immediately generate paired standalone VOD backfill chat JSON directly from in-memory backfill dataset
         try {
           const dateMatch = session.folderPath.match(/_(\d{4}-\d{2}-\d{2})_/);
-          const dateStr = dateMatch ? dateMatch[1] : new Date().toISOString().split('T')[0];
+          const dateStr = dateMatch ? dateMatch[1] : formatLocalDateYYYYMMDD();
           const vodGameName = gameName || session.currentGame;
           const cleanName = vodGameName ? vodGameName.replace(/[^a-z0-9]/gi, '_').toLowerCase() : '';
           const vodJsonOutputName = cleanName
@@ -2931,7 +4161,6 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
             {
               comments: standaloneComments,
               events: [],
-              ...(session.thirdPartyEmotes ? { emotes: session.thirdPartyEmotes } : {}),
             },
             {
               channelLogin,
@@ -2941,7 +4170,6 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
               createdAt: session.startTime || new Date(broadcastStartMs).toISOString(),
               gameName: vodGameName || "",
               durationSec: standaloneDuration,
-              thirdPartyEmotes: session.thirdPartyEmotes || [],
             }
           );
 
@@ -3001,6 +4229,204 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
     }
   }
 
+  /**
+   * Immediately closes stale pre-sleep IRC & Hermes WebSockets so live chat reconnects
+   * without waiting for a 90s heartbeat silence timeout.
+   */
+  export function forceReconnectLiveChat(channelLogin: string): void {
+    const session = state.activeDownloadSessions[channelLogin];
+    if (!session || session.isStopped || session.captureMode === 'video_only') return;
+
+    if (session.chatHeartbeatInterval) {
+      clearInterval(session.chatHeartbeatInterval);
+      session.chatHeartbeatInterval = null;
+    }
+
+    if (session.chatWs) {
+      addLog(`[Chat] Forcing immediate IRC & Hermes reconnect for @${channelLogin} after wake/downtime...`);
+      try {
+        session.chatWs.terminate();
+      } catch {
+        try {
+          session.chatWs.close();
+        } catch {}
+      }
+    }
+
+    try {
+      refreshLiveChatAuth(channelLogin);
+    } catch {}
+  }
+
+  /**
+   * Surgically fetches ONLY missing chat comments from Twitch's VOD GQL API for a downtime/sleep window
+   * and appends deduplicated entries into the live `.comments.jsonl` journal, preserving 100% of
+   * live-captured IRC messages, moderation states, and Hermes overlay events.
+   */
+  export function backfillChatGap(
+    channelLogin: string,
+    gapStartOffsetSec: number,
+    gapEndOffsetSec: number,
+    reasonLabel = "downtime"
+  ): Promise<number> {
+    const session = state.activeDownloadSessions[channelLogin];
+    if (!session || session.captureMode === 'video_only') {
+      return Promise.resolve(0);
+    }
+
+    const fetchStart = Math.max(0, Math.floor(gapStartOffsetSec) - 15);
+    const fetchEnd = Math.max(fetchStart + 30, Math.ceil(gapEndOffsetSec) + 15);
+    const folderPath = session.folderPath;
+    const chatFilePath = session.chatFilePath;
+    const prevPromise = session.activeChatBackfillPromise;
+
+    const runGapFill = async (): Promise<number> => {
+      if (prevPromise) {
+        try {
+          await prevPromise;
+        } catch {}
+      }
+
+      const formatSec = (sec: number) => {
+        const s = Math.max(0, Math.floor(sec));
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const r = s % 60;
+        return h > 0
+          ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+          : `${m}:${String(r).padStart(2, '0')}`;
+      };
+
+      addLog(
+        `[Chat Gap Fill] Scheduling surgical VOD chat recovery for @${channelLogin} (${formatSec(fetchStart)}–${formatSec(fetchEnd)}, reason: ${reasonLabel}). Preserving all live IRC & Hermes events...`
+      );
+
+      // Give Twitch's live VOD comment index a brief head start so messages up to wake time are indexed
+      const sleepWait = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          timer.unref?.();
+        });
+      await sleepWait(30_000);
+
+      const curSession = state.activeDownloadSessions[channelLogin];
+      const existingIds = curSession?.chatExistingIds || new Set<string>();
+      const journalPath = chatFilePath ? getCommentsJournalPath(chatFilePath) : null;
+
+      // Hydrate existing IDs from journal on disk if set was empty
+      if (existingIds.size === 0 && journalPath && fs.existsSync(journalPath)) {
+        try {
+          const raw = await fs.promises.readFile(journalPath, 'utf8');
+          for (const line of raw.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            try {
+              const obj = JSON.parse(line);
+              if (obj && obj._id) existingIds.add(obj._id);
+            } catch {}
+          }
+        } catch {}
+      }
+
+      let totalInserted = 0;
+      const attemptGapQuery = async (attemptNum: number): Promise<{ fetched: number; inserted: number; maxOffsetSeen: number }> => {
+        const res = await downloadVodChat(
+          channelLogin,
+          folderPath,
+          true,
+          chatFilePath || path.join(folderPath, 'chat.json'),
+          fetchStart,
+          false,
+          curSession?.commentsWritten || 0,
+          fetchEnd,
+          existingIds
+        );
+
+        const comments = res?.backfillComments || [];
+        let maxOffsetSeen = 0;
+        let inserted = 0;
+        let ndjson = "";
+
+        if (comments.length > 0) {
+          const liveSess = state.activeDownloadSessions[channelLogin];
+          if (liveSess) {
+            if (!liveSess.usedFirstPartyEmotes) liveSess.usedFirstPartyEmotes = new Map<string, string>();
+            if (!liveSess.usedTwitchBadges) liveSess.usedTwitchBadges = new Map<string, Set<string>>();
+            extractUsedEmotesAndBadgesFromComments(
+              comments,
+              undefined,
+              liveSess.usedFirstPartyEmotes,
+              liveSess.usedTwitchBadges
+            );
+          }
+
+          for (const c of comments) {
+            if (!c || !c._id) continue;
+            const off = Number(c.content_offset_seconds || 0);
+            if (off > maxOffsetSeen) maxOffsetSeen = off;
+            if (existingIds.has(c._id)) continue;
+            existingIds.add(c._id);
+            ndjson += JSON.stringify(c) + "\n";
+            inserted++;
+          }
+
+          if (ndjson) {
+            if (liveSess?.chatStream && !liveSess.chatStream.destroyed && !liveSess.chatStream.writableEnded) {
+              liveSess.chatStream.write(ndjson);
+              liveSess.commentsWritten = (liveSess.commentsWritten || 0) + inserted;
+            } else if (journalPath) {
+              await fs.promises.appendFile(journalPath, ndjson, 'utf8').catch(() => {});
+            }
+          }
+        }
+
+        if (attemptNum === 1 && inserted > 0) {
+          addLog(
+            `[Chat Gap Fill] Pass 1 recovered ${inserted} missing chat message(s) for @${channelLogin} (max offset ${formatSec(maxOffsetSeen)}).`
+          );
+        }
+        return { fetched: comments.length, inserted, maxOffsetSeen };
+      };
+
+      try {
+        const pass1 = await attemptGapQuery(1);
+        totalInserted += pass1.inserted;
+
+        // If Twitch's live VOD chat index hadn't caught up to the end of the gap yet, retry once more after 45s
+        const needsSecondPass =
+          pass1.fetched === 0 || pass1.maxOffsetSeen < Math.max(fetchStart, gapEndOffsetSec - 20);
+        if (needsSecondPass) {
+          addLog(
+            `[Chat Gap Fill] Twitch VOD chat index still catching up for @${channelLogin} (reached ${formatSec(pass1.maxOffsetSeen)} vs target ${formatSec(gapEndOffsetSec)}). Retrying in 45s...`
+          );
+          await sleepWait(45_000);
+          const pass2 = await attemptGapQuery(2);
+          totalInserted += pass2.inserted;
+        }
+
+        addLog(
+          `[Chat Gap Fill] Complete for @${channelLogin}: merged ${totalInserted} missing VOD message(s) into live chat journal (${formatSec(fetchStart)}–${formatSec(fetchEnd)}; live IRC & Hermes events 100% preserved).`
+        );
+      } catch (err: any) {
+        addLog(`[Chat Gap Fill] Warning: VOD chat gap recovery failed for @${channelLogin}: ${err?.message || err}`);
+      }
+
+      return totalInserted;
+    };
+
+    const promise = runGapFill();
+    const voidPromise: Promise<void> = promise
+      .then(() => undefined)
+      .finally(() => {
+        const liveSess = state.activeDownloadSessions[channelLogin];
+        if (liveSess && liveSess.activeChatBackfillPromise === voidPromise) {
+          liveSess.activeChatBackfillPromise = null;
+        }
+      });
+
+    session.activeChatBackfillPromise = voidPromise;
+    return promise;
+  }
+
   export function abortAllChatProcesses() {
     for (const job of renderQueue) {
       cancelledRenderTaskIds.add(job.taskId);
@@ -3011,4 +4437,5 @@ export async function startLiveChatDownload(channelLogin: string, folderPath: st
     for (const taskId of Object.keys(state.activeProcesses)) {
       abortChatProcess(taskId);
     }
+    notifyHeavyJobIdle();
   }

@@ -40,18 +40,242 @@ export function formatWindowsExplorerArgument(winPath: string): string {
 }
 
 /**
- * Inline PowerShell + C# Win32 P/Invoke bridge that detects Session 0 (Windows Service)
- * and launches explorer.exe inside the active interactive desktop user session
- * using WTSGetActiveConsoleSessionId / WTSEnumerateSessionsW + WTSQueryUserToken +
- * DuplicateTokenEx + CreateEnvironmentBlock + CreateProcessAsUserW.
+ * Encodes a PowerShell script string as UTF-16LE Base64 for `-EncodedCommand`.
+ */
+export function encodePowerShellCommand(script: string): string {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+/**
+ * Builds a self-contained PowerShell + Win32 helper that runs inside the interactive
+ * desktop user session (Session > 0), opens the target folder in File Explorer,
+ * locates the matching Explorer window via Shell.Application, restores it if minimized,
+ * and brings it to the foreground in front of the browser.
  *
- * The target folder path is supplied via the VOD_OPEN_FOLDER_PATH environment variable
- * to eliminate any shell-escaping or command-injection edge cases.
+ * The folder path is embedded as UTF-8 Base64 so special characters, spaces, quotes,
+ * and non-ASCII folder names never suffer shell-escaping issues.
+ */
+export function buildWindowsExplorerForegroundHelperScript(winPath: string): string {
+  const normalizedPath = path.win32.normalize(winPath);
+  const targetPathB64 = Buffer.from(normalizedPath, "utf8").toString("base64");
+  const explorerArg = formatWindowsExplorerArgument(normalizedPath);
+  const explorerArgB64 = Buffer.from(explorerArg, "utf8").toString("base64");
+
+  const rawScript = String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+$targetPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${targetPathB64}'))
+$explorerArg = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${explorerArgB64}'))
+
+if ([string]::IsNullOrWhiteSpace($env:WINDIR)) {
+  $explorerExe = 'C:\Windows\explorer.exe'
+} else {
+  $explorerExe = Join-Path $env:WINDIR 'explorer.exe'
+}
+
+function Normalize-FolderPath([string]$p) {
+  if ([string]::IsNullOrWhiteSpace($p)) { return '' }
+  $full = $p.Trim().Replace('/', '\')
+  if ($full -match '^[A-Za-z]:\\?$') {
+    return ($full.Substring(0, 2).ToLowerInvariant() + '\')
+  }
+  return $full.TrimEnd('\').ToLowerInvariant()
+}
+
+function Get-ExplorerWindowEntries($shellObj) {
+  $list = @()
+  if ($null -eq $shellObj) { return $list }
+  try {
+    foreach ($w in @($shellObj.Windows())) {
+      try {
+        $h = [int64]$w.HWND
+        if ($h -le 0) { continue }
+        $p = ''
+        try {
+          if ($w.Document -and $w.Document.Folder -and $w.Document.Folder.Self) {
+            $p = [string]$w.Document.Folder.Self.Path
+          }
+        } catch {}
+        if ([string]::IsNullOrWhiteSpace($p)) {
+          try {
+            $u = [string]$w.LocationURL
+            if ($u -and $u.StartsWith('file:', [System.StringComparison]::OrdinalIgnoreCase)) {
+              $p = ([System.Uri]$u).LocalPath
+            }
+          } catch {}
+        }
+        $list += [PSCustomObject]@{ Hwnd = $h; NormPath = (Normalize-FolderPath $p) }
+      } catch {}
+    }
+  } catch {}
+  return $list
+}
+
+$normTarget = Normalize-FolderPath $targetPath
+$shell = $null
+$beforeHwnds = @{}
+try {
+  $shell = New-Object -ComObject Shell.Application
+  foreach ($entry in (Get-ExplorerWindowEntries $shell)) {
+    $beforeHwnds[$entry.Hwnd] = $true
+  }
+} catch {}
+
+Start-Process -FilePath $explorerExe -ArgumentList $explorerArg
+
+$focusCs = @'
+using System;
+using System.Runtime.InteropServices;
+public static class VodWindowFocus
+{
+    private const int SW_SHOW = 5;
+    private const int SW_RESTORE = 9;
+    private const int ASFW_ANY = -1;
+    private const byte VK_MENU = 0x12;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_SHOWWINDOW = 0x0040;
+    private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int dwProcessId);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    public static bool BringToFront(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+        AllowSetForegroundWindow(ASFW_ANY);
+        ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+        IntPtr fgHwnd = GetForegroundWindow();
+        if (fgHwnd == hwnd) return true;
+        uint curThread = GetCurrentThreadId();
+        uint fgPid;
+        uint fgThread = fgHwnd != IntPtr.Zero ? GetWindowThreadProcessId(fgHwnd, out fgPid) : 0;
+        uint targetPid;
+        uint targetThread = GetWindowThreadProcessId(hwnd, out targetPid);
+        bool attachedFg = false;
+        bool attachedTarget = false;
+        try
+        {
+            if (fgThread != 0 && fgThread != curThread) attachedFg = AttachThreadInput(curThread, fgThread, true);
+            if (targetThread != 0 && targetThread != curThread && targetThread != fgThread) attachedTarget = AttachThreadInput(curThread, targetThread, true);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            if (attachedTarget) AttachThreadInput(curThread, targetThread, false);
+            if (attachedFg) AttachThreadInput(curThread, fgThread, false);
+        }
+        if (GetForegroundWindow() == hwnd) return true;
+        keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
+        try
+        {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+        if (GetForegroundWindow() == hwnd) return true;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        return GetForegroundWindow() == hwnd;
+    }
+}
+'@
+
+try {
+  if (-not ('VodWindowFocus' -as [type])) {
+    Add-Type -TypeDefinition $focusCs -Language CSharp
+  }
+} catch {}
+
+if ($null -eq $shell) {
+  try { $shell = New-Object -ComObject Shell.Application } catch {}
+}
+
+$targetHwnd = [int64]0
+for ($iter = 0; $iter -lt 25; $iter++) {
+  $entries = Get-ExplorerWindowEntries $shell
+  $newPathMatch = [int64]0
+  $existingPathMatch = [int64]0
+  $newAny = [int64]0
+
+  foreach ($entry in $entries) {
+    $isNew = -not $beforeHwnds.ContainsKey($entry.Hwnd)
+    if ($entry.NormPath -eq $normTarget) {
+      if ($isNew) {
+        $newPathMatch = $entry.Hwnd
+        break
+      } elseif ($existingPathMatch -eq 0) {
+        $existingPathMatch = $entry.Hwnd
+      }
+    } elseif ($isNew -and $newAny -eq 0) {
+      $newAny = $entry.Hwnd
+    }
+  }
+
+  if ($newPathMatch -ne 0) {
+    $targetHwnd = $newPathMatch
+    break
+  }
+  if ($iter -ge 3) {
+    if ($existingPathMatch -ne 0) {
+      $targetHwnd = $existingPathMatch
+      break
+    }
+    if ($newAny -ne 0) {
+      $targetHwnd = $newAny
+      break
+    }
+  }
+  Start-Sleep -Milliseconds 100
+}
+
+if ($targetHwnd -ne 0 -and ('VodWindowFocus' -as [type])) {
+  $ptr = [IntPtr]$targetHwnd
+  [void][VodWindowFocus]::BringToFront($ptr)
+  Start-Sleep -Milliseconds 150
+  if ([VodWindowFocus]::GetForegroundWindow() -ne $ptr) {
+    [void][VodWindowFocus]::BringToFront($ptr)
+  }
+}
+`;
+
+  return rawScript
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"))
+    .join("\n");
+}
+
+/**
+ * Inline PowerShell + C# Win32 P/Invoke bridge that detects Session 0 (Windows Service)
+ * and launches a hidden interactive-session helper (or explorer.exe fallback) inside the
+ * active desktop user session using WTSGetActiveConsoleSessionId / WTSEnumerateSessionsW +
+ * WTSQueryUserToken + DuplicateTokenEx + CreateEnvironmentBlock + CreateProcessAsUserW.
+ *
+ * Arguments are supplied via environment variables (`VOD_OPEN_FOLDER_PATH`,
+ * `VOD_OPEN_HELPER_ENCODED`, `VOD_PS_EXE`) to eliminate shell-escaping edge cases.
  */
 export const WINDOWS_SESSION_EXPLORER_PS1 = String.raw`
 $ErrorActionPreference = 'Stop'
 try {
   $targetArg = $env:VOD_OPEN_FOLDER_PATH
+  $encodedHelper = $env:VOD_OPEN_HELPER_ENCODED
   if ([string]::IsNullOrWhiteSpace($targetArg)) {
     Write-Output 'ERR:Missing target folder path.'
     exit 1
@@ -60,12 +284,23 @@ try {
   $currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
   if ([string]::IsNullOrWhiteSpace($env:WINDIR)) {
     $explorerExe = 'C:\Windows\explorer.exe'
+    $defaultPsExe = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
   } else {
     $explorerExe = Join-Path $env:WINDIR 'explorer.exe'
+    $defaultPsExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  }
+
+  $psExe = $env:VOD_PS_EXE
+  if ([string]::IsNullOrWhiteSpace($psExe) -or -not (Test-Path $psExe)) {
+    $psExe = $defaultPsExe
   }
 
   if ($currentSessionId -gt 0) {
-    Start-Process -FilePath $explorerExe -ArgumentList $targetArg
+    if (-not [string]::IsNullOrWhiteSpace($encodedHelper) -and (Test-Path $psExe)) {
+      Start-Process -FilePath $psExe -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedHelper) -WindowStyle Hidden
+    } else {
+      Start-Process -FilePath $explorerExe -ArgumentList $targetArg
+    }
     Write-Output ("OK:INTERACTIVE:" + $currentSessionId)
     exit 0
   }
@@ -82,8 +317,10 @@ public static class VodSessionBridge
     private const int SecurityImpersonation = 2;
     private const int TokenPrimary = 1;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const uint CREATE_NO_WINDOW = 0x08000000;
     private const uint NORMAL_PRIORITY_CLASS = 0x00000020;
     private const int STARTF_USESHOWWINDOW = 0x00000001;
+    private const short SW_HIDE = 0;
     private const short SW_SHOW = 5;
     private const int WTSActive = 0;
     private const int WTSConnected = 1;
@@ -237,7 +474,7 @@ public static class VodSessionBridge
         return false;
     }
 
-    public static uint LaunchInActiveSession(string explorerExe, string folderArg)
+    public static uint LaunchInActiveSession(string exePath, string arguments, bool hideWindow)
     {
         uint sessionId;
         IntPtr userToken = IntPtr.Zero;
@@ -268,6 +505,10 @@ public static class VodSessionBridge
             }
 
             uint creationFlags = NORMAL_PRIORITY_CLASS;
+            if (hideWindow)
+            {
+                creationFlags |= CREATE_NO_WINDOW;
+            }
             if (CreateEnvironmentBlock(out envBlock, primaryToken, false))
             {
                 creationFlags |= CREATE_UNICODE_ENVIRONMENT;
@@ -281,12 +522,12 @@ public static class VodSessionBridge
             si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
             si.lpDesktop = @"winsta0\default";
             si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_SHOW;
+            si.wShowWindow = hideWindow ? SW_HIDE : SW_SHOW;
 
-            StringBuilder cmdLine = new StringBuilder("\"" + explorerExe + "\" " + folderArg);
+            StringBuilder cmdLine = new StringBuilder("\"" + exePath + "\" " + arguments);
             if (!CreateProcessAsUser(
                 primaryToken,
-                explorerExe,
+                exePath,
                 cmdLine,
                 IntPtr.Zero,
                 IntPtr.Zero,
@@ -319,7 +560,12 @@ public static class VodSessionBridge
     Add-Type -TypeDefinition $csCode -Language CSharp
   }
 
-  $launchedSession = [VodSessionBridge]::LaunchInActiveSession($explorerExe, $targetArg)
+  if (-not [string]::IsNullOrWhiteSpace($encodedHelper) -and (Test-Path $psExe)) {
+    $helperArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand " + $encodedHelper
+    $launchedSession = [VodSessionBridge]::LaunchInActiveSession($psExe, $helperArgs, $true)
+  } else {
+    $launchedSession = [VodSessionBridge]::LaunchInActiveSession($explorerExe, $targetArg, $false)
+  }
   Write-Output ("OK:SESSION0:" + $launchedSession)
   exit 0
 } catch {
@@ -334,27 +580,60 @@ public static class VodSessionBridge
 
 function spawnInteractiveWindowsExplorer(winPath: string): Promise<OpenFolderResult> {
   return new Promise((resolve) => {
+    const psExe = getWindowsPowerShellPath();
     const explorerExe = path.join(process.env.WINDIR || "C:\\Windows", "explorer.exe");
     const arg = /^[A-Za-z]:\\$/.test(winPath) ? winPath : winPath.replace(/\\+$/, "");
+    const encodedHelper = encodePowerShellCommand(
+      buildWindowsExplorerForegroundHelperScript(winPath)
+    );
+
+    const fallbackDirectExplorer = () => {
+      const fallbackChild = spawn(explorerExe, [arg], {
+        detached: true,
+        stdio: "ignore",
+      });
+      fallbackChild.on("error", (err) => {
+        addLog(`[Explorer] Direct explorer spawn failed (${err.message}). Trying shell start...`);
+        exec(`start "" "${arg}"`, (execErr) => {
+          if (execErr) {
+            addLog(`[Explorer] Error opening folder: ${execErr.message}`);
+            resolve({ success: false, folderPath: winPath, error: execErr.message });
+          } else {
+            resolve({ success: true, folderPath: winPath, sessionBridged: false });
+          }
+        });
+      });
+      setTimeout(() => {
+        fallbackChild.unref();
+        resolve({ success: true, folderPath: winPath, sessionBridged: false });
+      }, 200);
+    };
 
     let settled = false;
-    const child = spawn(explorerExe, [arg], {
-      detached: true,
-      stdio: "ignore",
-    });
+    const child = spawn(
+      psExe,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        encodedHelper,
+      ],
+      {
+        detached: true,
+        windowsHide: true,
+        stdio: "ignore",
+      }
+    );
 
     child.on("error", (err) => {
       if (settled) return;
       settled = true;
-      addLog(`[Explorer] Direct explorer spawn failed (${err.message}). Trying shell start...`);
-      exec(`start "" "${arg}"`, (execErr) => {
-        if (execErr) {
-          addLog(`[Explorer] Error opening folder: ${execErr.message}`);
-          resolve({ success: false, folderPath: winPath, error: execErr.message });
-        } else {
-          resolve({ success: true, folderPath: winPath, sessionBridged: false });
-        }
-      });
+      addLog(`[Explorer] Interactive foreground helper failed (${err.message}). Falling back to explorer.exe...`);
+      fallbackDirectExplorer();
     });
 
     setTimeout(() => {
@@ -418,6 +697,9 @@ function launchWindowsExplorerViaSessionBridge(winPath: string): Promise<OpenFol
 
     const psExe = getWindowsPowerShellPath();
     const explorerArg = formatWindowsExplorerArgument(winPath);
+    const encodedHelper = encodePowerShellCommand(
+      buildWindowsExplorerForegroundHelperScript(winPath)
+    );
     let settled = false;
     let stdout = "";
     let stderr = "";
@@ -438,6 +720,8 @@ function launchWindowsExplorerViaSessionBridge(winPath: string): Promise<OpenFol
         env: {
           ...process.env,
           VOD_OPEN_FOLDER_PATH: explorerArg,
+          VOD_OPEN_HELPER_ENCODED: encodedHelper,
+          VOD_PS_EXE: psExe,
         },
       }
     );
@@ -489,7 +773,7 @@ function launchWindowsExplorerViaSessionBridge(winPath: string): Promise<OpenFol
         const match = out.match(/OK:SESSION0:(\d+)/);
         const desktopSession = match ? match[1] : "1";
         addLog(
-          `[Explorer] Bridged Session 0 service -> active desktop Session ${desktopSession} for ${winPath}`
+          `[Explorer] Bridged Session 0 service -> active desktop Session ${desktopSession} (foreground focus) for ${winPath}`
         );
         finish({ success: true, folderPath: winPath, sessionBridged: true });
         return;
@@ -499,7 +783,7 @@ function launchWindowsExplorerViaSessionBridge(winPath: string): Promise<OpenFol
         const match = out.match(/OK:INTERACTIVE:(\d+)/);
         cachedWindowsSessionId = match ? parseInt(match[1], 10) : 1;
         addLog(
-          `[Explorer] Opened Windows Explorer in interactive Session ${cachedWindowsSessionId} for ${winPath}`
+          `[Explorer] Opened Windows Explorer in interactive Session ${cachedWindowsSessionId} (foreground focus) for ${winPath}`
         );
         finish({ success: true, folderPath: winPath, sessionBridged: false });
         return;
@@ -557,7 +841,7 @@ export async function openFolderInOs(targetPath?: string): Promise<OpenFolderRes
   if (process.platform === "win32") {
     const winPath = path.normalize(resolved);
     // Once we know we are running directly in an interactive user session (> 0),
-    // skip PowerShell overhead and launch explorer.exe immediately.
+    // skip the Session 0 bridge check and invoke the hidden foreground helper directly.
     if (cachedWindowsSessionId !== null && cachedWindowsSessionId > 0) {
       return spawnInteractiveWindowsExplorer(winPath);
     }

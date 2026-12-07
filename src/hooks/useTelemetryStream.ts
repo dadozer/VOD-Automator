@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { vodApi } from "../api/client";
 import type { Config, SessionsDeltaPayload, Status } from "../types";
 
-const MAX_CLIENT_LOGS = 300;
+const MAX_CLIENT_LOGS = 600;
 
 interface UseTelemetryStreamOptions {
   isConfigDirty: boolean;
@@ -190,6 +190,8 @@ export function useTelemetryStream({
                     monitoredChannels: delta.monitoredChannels,
                     isLive: delta.isLive,
                     lastCheckTime: delta.lastCheckTime,
+                    processingQueuePaused: delta.processingQueuePaused,
+                    queuedHeavyJobsCount: delta.queuedHeavyJobsCount,
                     systemHealth: delta.systemHealth ?? prev.systemHealth,
                     activeSessions: delta.activeSessions,
                   }

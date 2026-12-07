@@ -7,9 +7,11 @@ import cors from "cors";
 import dotenv from "dotenv";
 
 import { state, loadState, addLog, flushStateSync, PROJECT_ROOT } from "./src/services/state";
-import { startMonitoring, checkOrphanedSession } from "./src/services/download";
+import { startMonitoring, checkOrphanedSession, handleSystemWake } from "./src/services/download";
+import { startPowerAndSleepMonitors, stopPowerAndSleepMonitors } from "./src/services/powerGuard";
 import { abortAllFfmpegProcesses } from "./src/services/video";
 import { abortAllChatProcesses } from "./src/services/chat";
+import { abortAllCompositeJobs } from "./src/services/compositor";
 import { setupRoutes } from "./src/routes/api";
 
 dotenv.config();
@@ -155,6 +157,10 @@ async function startServer() {
       state.config.isMonitoring = true;
       startMonitoring();
     }
+
+    startPowerAndSleepMonitors((wakeInfo) => {
+      handleSystemWake(wakeInfo);
+    });
   });
 
   server.on('error', (err: any) => {
@@ -179,11 +185,19 @@ async function startServer() {
     } catch {}
 
     try {
+      stopPowerAndSleepMonitors();
+    } catch (e) {}
+
+    try {
       abortAllFfmpegProcesses();
     } catch (e) {}
 
     try {
       abortAllChatProcesses();
+    } catch (e) {}
+
+    try {
+      abortAllCompositeJobs();
     } catch (e) {}
 
     try {

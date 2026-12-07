@@ -127,9 +127,12 @@ export function serializeActiveSessions(
         initialJoinOffsetSec: session.initialJoinOffsetSec,
         firstSeqNum: session.firstSeqNum,
         gapAdjustments: session.gapAdjustments,
+        gapPatches: session.gapPatches,
+        hasOpaqueSegmentUrls: session.hasOpaqueSegmentUrls,
         missingCount: session.missingCount,
         downloadedSegments: serializeDownloadedSegments(session.downloadedSegments),
         autoRenderChat: session.autoRenderChat,
+        autoComposite: session.autoComposite,
         captureMode: session.captureMode || "both",
       },
     ])
@@ -263,18 +266,46 @@ export class SessionJournalRepository {
           }
 
           if (task.status === "running") {
+            const interruptedStage = task.pipelineStages?.find((s) => s.status === "running");
+            if (Array.isArray(task.pipelineStages) && task.pipelineStages.length > 0) {
+              task.pipelineStages = task.pipelineStages.map((s) =>
+                s.status === "running"
+                  ? { ...s, status: "error", detail: "Interrupted (App Restarted)", percent: null }
+                  : s.status === "pending"
+                  ? { ...s, status: "skipped", detail: "Interrupted", percent: null }
+                  : s
+              );
+              delete task.activeRenderTaskId;
+              delete task.activeCompositeTaskId;
+              delete task.autoDeleteInputs;
+            }
+
             task.status = "error";
             task.progressText = "Process interrupted (App Restarted). Select an action below.";
             task.actionRequired = true;
-            if (task.name.includes("Stitch") || taskId.includes("stitch") || task.retrySpec) {
+            if (
+              interruptedStage?.key === "remux" ||
+              task.name.includes("Stitch") ||
+              taskId.includes("stitch") ||
+              task.retrySpec
+            ) {
               task.actions = [
                 { label: "Retry Stitching", value: "retry_stitch" },
-                { label: "Dismiss", value: "dismiss" },
+                { label: "Open Folder", value: "open_folder" },
               ];
-            } else if (task.name.includes("Render") || taskId.includes("render")) {
+            } else if (
+              interruptedStage?.key === "chat_render" ||
+              task.name.includes("Render") ||
+              taskId.includes("render")
+            ) {
               task.actions = [
                 { label: "Retry Render", value: "render_chat" },
-                { label: "Dismiss", value: "dismiss" },
+                { label: "Open Folder", value: "open_folder" },
+              ];
+            } else if (interruptedStage?.key === "composite") {
+              task.actions = [
+                { label: "Open Compositor", value: "open_compositor" },
+                { label: "Open Folder", value: "open_folder" },
               ];
             } else if (task.name.includes("Download VOD") || taskId.includes("download")) {
               task.actions = [
@@ -349,8 +380,24 @@ export class SessionJournalRepository {
             }
           }
 
+          // Any gap patch that was mid-download when the app restarted cannot resume its in-memory timer;
+          // keep 'ready' bridges intact and mark interrupted ones as fallback_gap with gapAdjustments preserved.
+          const restoredGapPatches = Array.isArray(savedSession.gapPatches)
+            ? savedSession.gapPatches.map((p: any) =>
+                p && (p.status === "waiting_vod" || p.status === "downloading" || p.status === "fingerprinting")
+                  ? {
+                      ...p,
+                      status: "fallback_gap",
+                      completedAtMs: Date.now(),
+                      failureReason: "App restarted before live VOD gap patch completed",
+                    }
+                  : p
+              )
+            : undefined;
+
           restoredSessions[channel] = {
             ...savedSession,
+            ...(restoredGapPatches ? { gapPatches: restoredGapPatches } : {}),
             downloadedSegments: deserializedSegments,
             playlistPollInterval: null,
             isRefreshingPlaylist: false,

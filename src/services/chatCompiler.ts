@@ -1,15 +1,17 @@
 import fs from "fs";
 import path from "path";
-import { addLog } from "./state";
+import { state, addLog } from "./state";
 import {
   populateEmbeddedDataForChat,
   fetchFirstPartyEmotesFromMap,
   fetchTwitchBadgesFromMap,
   extractUsedEmotesAndBadgesFromComments,
+  sanitizeEmbeddedData,
 } from "./emotes";
 import {
   getSignedElapsedDurationBetweenChunks,
   readSessionManifestSync,
+  buildSliceDriftMapper,
 } from "./sessionManifest";
 import {
   isPreStreamComment,
@@ -213,30 +215,27 @@ export function normalizeTwitchDownloaderSchema(
       .map((evt: any, idx: number) => normalizeEventSchema(evt, idx));
   }
 
-  const fallbackThirdParty =
+  if ("emotes" in out) {
+    delete out.emotes;
+  }
+
+  const candidateThirdParty =
     (Array.isArray(out.embeddedData?.thirdParty) && out.embeddedData.thirdParty.length > 0
       ? out.embeddedData.thirdParty
       : null) ||
-    (Array.isArray(out.emotes) && out.emotes.length > 0 ? out.emotes : null) ||
     defaults?.thirdPartyEmotes ||
     [];
 
-  if (!out.embeddedData || typeof out.embeddedData !== "object") {
-    out.embeddedData = {
-      thirdParty: fallbackThirdParty,
-      firstParty: [],
-      twitchBadges: [],
-    };
+  const sanitizedEmbedded = sanitizeEmbeddedData({
+    thirdParty: candidateThirdParty,
+    firstParty: out.embeddedData?.firstParty,
+    twitchBadges: out.embeddedData?.twitchBadges,
+  });
+
+  if (sanitizedEmbedded) {
+    out.embeddedData = sanitizedEmbedded;
   } else {
-    if (!Array.isArray(out.embeddedData.thirdParty) || out.embeddedData.thirdParty.length === 0) {
-      out.embeddedData.thirdParty = fallbackThirdParty;
-    }
-    if (!Array.isArray(out.embeddedData.firstParty)) {
-      out.embeddedData.firstParty = [];
-    }
-    if (!Array.isArray(out.embeddedData.twitchBadges)) {
-      out.embeddedData.twitchBadges = [];
-    }
+    delete out.embeddedData;
   }
 
   return out;
@@ -592,13 +591,44 @@ export function applySyncOffsetToEvents(
 }
 
 /**
- * Applies render-time `syncOffset` (e.g. -7.5s HEVC / -2.5s H.264) to `comments[]`.
- * - When a slice contains Frame-0 pre-stream seeded messages (`is_pre_stream`), keeps them on
- *   Frame 0 (`0.0001s..`), keeps the `LIVE — Stream went live —` divider immediately after them,
- *   and clamps any early live broadcast comments (`0 <= rawOffset < |syncOffset|`) onto Frame 0
- *   below the Go-Live divider rather than dropping them, trimming oldest pre-stream messages if
- *   needed to respect `maxSeedMessages`.
- * - For non-seeded slices (e.g. Game 2+, custom clips, VOD backfills), shifts offsets and filters `< 0`.
+ * Resolves the configured render-time chat sync offset (in seconds) for HEVC (1440p) vs H.264 (1080p).
+ */
+export function getEffectiveRenderSyncOffsetSec(isHevcStream: boolean): number {
+  const cr = (state.config.chatRender || {}) as any;
+  const defaultOffset = isHevcStream ? -7.5 : -2.5;
+  const raw = isHevcStream
+    ? (cr.syncOffsetHevc !== undefined ? cr.syncOffsetHevc : -7.5)
+    : (cr.syncOffset !== undefined ? cr.syncOffset : -2.5);
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw;
+  }
+  const parsed = parseFloat(String(raw));
+  return Number.isFinite(parsed) ? parsed : defaultOffset;
+}
+
+/**
+ * Returns the extra post-end chat capture/slice padding (in seconds, capped at 60s) needed when
+ * the effective render sync offset is negative (e.g. -7.5s -> 7.5s) so the final seconds of a VOD
+ * still have live chat after render-time shifting.
+ */
+export function getNegativeSyncTailPadSec(isHevcStream: boolean): number {
+  const offset = getEffectiveRenderSyncOffsetSec(isHevcStream);
+  if (offset < 0 && Number.isFinite(offset)) {
+    return Math.min(60, Math.abs(offset));
+  }
+  return 0;
+}
+
+/**
+ * Applies render-time `syncOffset` (e.g. -7.5s HEVC / -2.5s H.264, or a positive offset) to `comments[]`.
+ * - Negative `syncOffset` with Frame-0 pre-stream seed: keeps pre-stream messages and the
+ *   `LIVE — Stream went live —` divider on Frame 0 (`0.0001s..`) and clamps early live comments
+ *   (`0 <= rawOffset < |syncOffset|`) onto Frame 0 below the divider rather than dropping them.
+ * - Positive `syncOffset` with Frame-0 pre-stream seed: adjusts the Go-Live point forward by
+ *   `+syncOffset`, promotes any pre-stream messages within `[-syncOffset, 0)` into real-time
+ *   playback during the opening lead-in (`0..syncOffset`), and keeps older pre-stream messages
+ *   seeded on Frame 0.
+ * - Non-seeded slices (e.g. Game 2+, custom clips, VOD backfills): shifts offsets and filters `< 0`.
  */
 export function applySyncOffsetToComments(
   comments: any[],
@@ -609,28 +639,144 @@ export function applySyncOffsetToComments(
   if (syncOffset === 0) return comments;
 
   const hasPreStreamSeed = comments.some((c) => isFrameZeroSeededComment(c));
-  if (!hasPreStreamSeed || syncOffset > 0) {
+  if (!hasPreStreamSeed) {
     const out: any[] = [];
     for (const rawC of comments) {
       if (!rawC) continue;
       const c = { ...rawC };
       if (typeof c.content_offset_seconds === "number") {
-        if (isFrameZeroSeededComment(c)) {
-          // Keep Frame-0 seed pinned to Frame 0 even if syncOffset > 0
-          c.content_offset_seconds = parseFloat(
-            Math.max(0.0001, c.content_offset_seconds).toFixed(4)
-          );
-        } else {
-          c.content_offset_seconds = parseFloat(
-            (c.content_offset_seconds + syncOffset).toFixed(3)
-          );
-        }
+        c.content_offset_seconds = parseFloat(
+          (c.content_offset_seconds + syncOffset).toFixed(3)
+        );
       }
       if (c.content_offset_seconds === undefined || c.content_offset_seconds >= 0) {
         out.push(c);
       }
     }
     return out;
+  }
+
+  // Positive syncOffset with Frame-0 pre-stream seed present:
+  // Shift the "Stream went live" boundary forward to `goLiveBase + syncOffset` and allow
+  // recent pre-stream messages sent within the lead-in window to scroll in live before Go-Live.
+  if (syncOffset > 0) {
+    const preStreamUsers: any[] = [];
+    let goLiveMarker: any | null = null;
+    const earlyLiveSeeded: any[] = [];
+    const postZeroLive: any[] = [];
+
+    for (const rawC of comments) {
+      if (!rawC) continue;
+      if (rawC._id === "dummy-end-message") {
+        const dummyClone = { ...rawC };
+        if (typeof dummyClone.content_offset_seconds === "number") {
+          dummyClone.content_offset_seconds = parseFloat(
+            (dummyClone.content_offset_seconds + syncOffset).toFixed(3)
+          );
+        }
+        postZeroLive.push(dummyClone);
+        continue;
+      }
+      if (isGoLiveMarkerComment(rawC)) {
+        goLiveMarker = JSON.parse(JSON.stringify(rawC));
+        continue;
+      }
+      if (isPreStreamComment(rawC)) {
+        preStreamUsers.push(JSON.parse(JSON.stringify(rawC)));
+        continue;
+      }
+      if (rawC.event_data?.is_frame_zero_seed === true) {
+        earlyLiveSeeded.push(JSON.parse(JSON.stringify(rawC)));
+        continue;
+      }
+      const cloned = JSON.parse(JSON.stringify(rawC));
+      if (typeof cloned.content_offset_seconds === "number") {
+        cloned.content_offset_seconds = parseFloat(
+          (cloned.content_offset_seconds + syncOffset).toFixed(3)
+        );
+      }
+      postZeroLive.push(cloned);
+    }
+
+    // Determine the signed slice-relative position of Go-Live before syncOffset:
+    // - Recorded explicitly on late-join slices (`-initialJoinOffsetSec`)
+    // - Defaults to 0.0s when there are no late-join early-live Frame-0 items
+    // - Null (keep pinned on Frame 0) only on legacy late-join JSONs lacking signed metadata
+    const explicitGoLiveBase = goLiveMarker?.event_data?.go_live_slice_offset_seconds;
+    const goLiveBaseOffsetSec: number | null =
+      typeof explicitGoLiveBase === "number" && Number.isFinite(explicitGoLiveBase)
+        ? explicitGoLiveBase
+        : earlyLiveSeeded.length === 0
+        ? 0
+        : null;
+
+    const frameZeroPre: any[] = [];
+    const promotedTimeline: any[] = [];
+
+    for (const pre of preStreamUsers) {
+      const preDelta = pre.event_data?.pre_stream_offset_seconds;
+      if (
+        goLiveBaseOffsetSec !== null &&
+        typeof preDelta === "number" &&
+        Number.isFinite(preDelta)
+      ) {
+        const shifted = goLiveBaseOffsetSec + preDelta + syncOffset;
+        if (shifted >= 0.02) {
+          pre.content_offset_seconds = parseFloat(shifted.toFixed(3));
+          promotedTimeline.push(pre);
+          continue;
+        }
+      }
+      frameZeroPre.push(pre);
+    }
+
+    let markerOnFrameZero = false;
+    if (goLiveMarker) {
+      if (goLiveBaseOffsetSec !== null) {
+        const shiftedMarker = goLiveBaseOffsetSec + syncOffset;
+        if (shiftedMarker >= 0.02) {
+          goLiveMarker.content_offset_seconds = parseFloat(shiftedMarker.toFixed(3));
+          promotedTimeline.push(goLiveMarker);
+        } else {
+          markerOnFrameZero = true;
+        }
+      } else {
+        markerOnFrameZero = true;
+      }
+    }
+
+    const frameZeroEarlyLive: any[] = [];
+    for (const early of earlyLiveSeeded) {
+      const rawSliceOff = early.event_data?.raw_slice_offset_seconds;
+      if (typeof rawSliceOff === "number" && Number.isFinite(rawSliceOff)) {
+        const shifted = rawSliceOff + syncOffset;
+        if (shifted >= 0.02) {
+          early.content_offset_seconds = parseFloat(shifted.toFixed(3));
+          promotedTimeline.push(early);
+          continue;
+        }
+      }
+      frameZeroEarlyLive.push(early);
+    }
+
+    const frameZeroItems: any[] = [...frameZeroPre];
+    if (markerOnFrameZero && goLiveMarker) {
+      frameZeroItems.push(goLiveMarker);
+    }
+    frameZeroItems.push(...frameZeroEarlyLive);
+
+    for (let idx = 0; idx < frameZeroItems.length; idx++) {
+      frameZeroItems[idx].content_offset_seconds = parseFloat(
+        ((idx + 1) * 0.0001).toFixed(4)
+      );
+    }
+
+    const combinedTimeline = [...promotedTimeline, ...postZeroLive];
+    combinedTimeline.sort(
+      (a, b) => (Number(a.content_offset_seconds) || 0) - (Number(b.content_offset_seconds) || 0)
+    );
+
+    return [...frameZeroItems, ...combinedTimeline];
   }
 
   // Negative syncOffset with Frame-0 pre-stream seed present:
@@ -885,6 +1031,12 @@ export function extractChatCommentsFallback(content: string): any {
     } catch (_) {}
   }
 
+  const sanitizedFallbackEmbedded = sanitizeEmbeddedData({
+    thirdParty,
+    firstParty: [],
+    twitchBadges: [],
+  });
+
   return {
     FileInfo: fileInfo,
     schemaVersion: "2.0-extended",
@@ -892,11 +1044,7 @@ export function extractChatCommentsFallback(content: string): any {
     video,
     comments,
     events: [],
-    embeddedData: {
-      thirdParty,
-      firstParty: [],
-      twitchBadges: [],
-    },
+    ...(sanitizedFallbackEmbedded ? { embeddedData: sanitizedFallbackEmbedded } : {}),
   };
 }
 
@@ -1115,7 +1263,25 @@ export interface CompileChatSliceParams {
   avgChunkDur?: number;
   expandEndToMaxComment?: boolean;
   includePreStreamSeed?: boolean;
+  /** Populate Frame 0 of non-zero slices (Game 2+, custom clips, mid-stream splices) with recent prior live messages (invisible: no Go-Live divider or age prefix). Defaults to state.config.preStreamChatEnabled ?? true. */
+  seedPriorSliceMessages?: boolean;
   maxPreStreamMessages?: number;
+  /** Exact ordered live chunk sequence numbers stitched into the paired .mp4 for PDT/PTS drift mapping */
+  chunkSeqs?: number[];
+  /** Override autoCompensateClockDrift config (defaults to config.chatRender.autoCompensateClockDrift ?? true) */
+  applyClockDriftCompensation?: boolean;
+  /** Extra trailing seconds past endOffsetSec to retain for negative render-time syncOffset (e.g. +7.5s for -7.5s HEVC) */
+  trailingSyncPadSec?: number;
+}
+
+export interface SliceClockDriftMetadata {
+  applied: boolean;
+  mode: "pdt_piecewise" | "ts_linear";
+  totalDriftSec: number;
+  ppm: number;
+  wallClockDurationSec: number;
+  probedDurationSec: number;
+  maxAbsCorrectionSec: number;
 }
 
 export interface CompileChatSliceResult {
@@ -1124,13 +1290,102 @@ export interface CompileChatSliceResult {
   eventCount: number;
   durationSec: number;
   effectiveEndOffsetSec: number;
+  priorSeedCount?: number;
+  clockDrift?: SliceClockDriftMetadata;
+}
+
+/**
+ * Removes prior-slice messages that were deleted, timed out, banned, or cleared by
+ * `clearmsg` / `clearchat` moderation events occurring strictly before `startOffsetSec`,
+ * so moderated messages from an earlier game do not reappear on Frame 0 of Game 2+.
+ */
+function pruneModeratedPriorEntries(
+  entries: { streamTime: number; comment: any }[],
+  events: any[],
+  startOffsetSec: number,
+  resolvedGaps: { gapOffsetSec: number; missingDurationSec: number }[]
+): { streamTime: number; comment: any }[] {
+  if (entries.length === 0 || !Array.isArray(events) || events.length === 0) {
+    return entries;
+  }
+
+  const deletedMsgIds = new Set<string>();
+  let lastClearAllSec = -Infinity;
+  const userClearMaxSec = new Map<string, number>();
+  const userLoginClearMaxSec = new Map<string, number>();
+
+  for (const evt of events) {
+    if (!evt) continue;
+    const evtType = String(evt.event_type || evt.type || "").toLowerCase();
+    if (evtType !== "clearmsg" && evtType !== "clearchat") continue;
+
+    let evtTime = Number(evt.content_offset_seconds);
+    if (!Number.isFinite(evtTime)) continue;
+    if (resolvedGaps.length > 0) {
+      for (const gap of resolvedGaps) {
+        if (evtTime > gap.gapOffsetSec) {
+          evtTime -= gap.missingDurationSec;
+        }
+      }
+    }
+    if (evtTime >= startOffsetSec) continue;
+
+    const data = evt.data || {};
+    if (evtType === "clearmsg") {
+      const targetMsgId = String(data.target_msg_id || "").trim();
+      if (targetMsgId) deletedMsgIds.add(targetMsgId);
+    } else if (evtType === "clearchat") {
+      const action = String(data.action || evt.action || "").toLowerCase();
+      const targetUserId = String(data.target_user_id || "").trim();
+      const targetUserLogin = String(data.target_user_login || "").trim().toLowerCase();
+      if (action === "clear_all" || (!targetUserId && !targetUserLogin)) {
+        if (evtTime > lastClearAllSec) lastClearAllSec = evtTime;
+      } else {
+        if (targetUserId) {
+          const prev = userClearMaxSec.get(targetUserId) ?? -Infinity;
+          if (evtTime > prev) userClearMaxSec.set(targetUserId, evtTime);
+        }
+        if (targetUserLogin) {
+          const prev = userLoginClearMaxSec.get(targetUserLogin) ?? -Infinity;
+          if (evtTime > prev) userLoginClearMaxSec.set(targetUserLogin, evtTime);
+        }
+      }
+    }
+  }
+
+  if (
+    deletedMsgIds.size === 0 &&
+    lastClearAllSec === -Infinity &&
+    userClearMaxSec.size === 0 &&
+    userLoginClearMaxSec.size === 0
+  ) {
+    return entries;
+  }
+
+  return entries.filter(({ streamTime, comment }) => {
+    if (streamTime <= lastClearAllSec) return false;
+    const msgId = String(comment?._id || "");
+    if (msgId && deletedMsgIds.has(msgId)) return false;
+    const uid = String(comment?.commenter?._id || "").trim();
+    if (uid) {
+      const cut = userClearMaxSec.get(uid);
+      if (cut !== undefined && streamTime <= cut) return false;
+    }
+    const ulogin = String(comment?.commenter?.name || "").trim().toLowerCase();
+    if (ulogin) {
+      const cut = userLoginClearMaxSec.get(ulogin);
+      if (cut !== undefined && streamTime <= cut) return false;
+    }
+    return true;
+  });
 }
 
 /**
  * Unified `ChatSliceCompiler`:
  * Consolidates all live game slices, custom range clips, append extensions, `chat_only` exports,
  * and VOD backfill fallback slices into a single deterministic pipeline.
- * Applies `gapAdjustments` uniformly to BOTH comments and broadcast events.
+ * Applies `gapAdjustments` and `segments.jsonl` PDT/PTS clock-drift mapping uniformly to BOTH
+ * comments and broadcast events.
  */
 export async function compileChatSlice(
   params: CompileChatSliceParams
@@ -1145,7 +1400,41 @@ export async function compileChatSlice(
   const baseSeq = params.baseSeq ?? 0;
   const avgChunkDur = params.avgChunkDur && params.avgChunkDur > 0 ? params.avgChunkDur : 2.0;
 
+  const autoCompensateDrift =
+    params.applyClockDriftCompensation ??
+    (state.config.chatRender?.autoCompensateClockDrift ?? true);
+  const driftMapper =
+    autoCompensateDrift &&
+    params.folderPath &&
+    Array.isArray(params.chunkSeqs) &&
+    params.chunkSeqs.length >= 10 &&
+    params.durationSec > 0
+      ? buildSliceDriftMapper({
+          folderPath: params.folderPath,
+          chunkSeqs: params.chunkSeqs,
+          probedDurationSec: params.durationSec,
+          fallbackAvgDur: avgChunkDur,
+          gapAdjustments,
+        })
+      : null;
+
+  const sliceTailPadSec =
+    typeof params.trailingSyncPadSec === "number" &&
+    Number.isFinite(params.trailingSyncPadSec) &&
+    params.trailingSyncPadSec > 0
+      ? Math.min(60, params.trailingSyncPadSec)
+      : 0;
+
   let effectiveEndOffsetSec = params.endOffsetSec;
+  if (driftMapper && driftMapper.wallClockDurationSec > 0) {
+    effectiveEndOffsetSec = Math.max(
+      effectiveEndOffsetSec,
+      params.startOffsetSec + driftMapper.wallClockDurationSec
+    );
+  }
+  if (sliceTailPadSec > 0) {
+    effectiveEndOffsetSec += sliceTailPadSec;
+  }
   if (params.expandEndToMaxComment && dataset.comments.length > 0) {
     let maxCommentSec = 0;
     for (const c of dataset.comments) {
@@ -1176,6 +1465,8 @@ export async function compileChatSlice(
         params.startOffsetSec <= 120));
 
   const filteredComments: any[] = [];
+  let priorSeedCount = 0;
+
   if (carryPreStreamAcrossJoinOffset && params.startOffsetSec > 0) {
     // Initial game started recording within <= 120s of go-live (`initialJoinOffsetSec > 0`):
     // Preserve Frame-0 pre-stream chat + Go-Live divider + [0, startOffsetSec) startup messages on Frame 0:00
@@ -1189,6 +1480,12 @@ export async function compileChatSlice(
       if (!c || c._id === "dummy-end-message") continue;
       if (isGoLiveMarkerComment(c)) {
         marker = JSON.parse(JSON.stringify(c));
+        if (!marker.event_data || typeof marker.event_data !== "object") {
+          marker.event_data = {};
+        }
+        marker.event_data.go_live_slice_offset_seconds = parseFloat(
+          (-params.startOffsetSec).toFixed(3)
+        );
         continue;
       }
       if (isPreStreamComment(c)) {
@@ -1211,12 +1508,17 @@ export async function compileChatSlice(
           clonedEarly.event_data = {};
         }
         clonedEarly.event_data.is_frame_zero_seed = true;
+        clonedEarly.event_data.raw_slice_offset_seconds = parseFloat(
+          (streamTime - params.startOffsetSec).toFixed(3)
+        );
         preJoinStartupLive.push(clonedEarly);
       } else if (streamTime <= effectiveEndOffsetSec) {
         const cloned = JSON.parse(JSON.stringify(c));
+        const rawRel = Math.max(0, streamTime - params.startOffsetSec);
+        const mappedRel = driftMapper ? driftMapper.mapWallRelToPts(rawRel) : rawRel;
         cloned.content_offset_seconds = Math.max(
           0.02,
-          parseFloat((streamTime - params.startOffsetSec).toFixed(3))
+          parseFloat(mappedRel.toFixed(3))
         );
         inSliceLive.push(cloned);
       }
@@ -1247,11 +1549,22 @@ export async function compileChatSlice(
 
     filteredComments.push(...frameZeroSeed, ...inSliceLive);
   } else {
+    const shouldSeedPriorSlice =
+      params.startOffsetSec > 0 &&
+      (params.seedPriorSliceMessages ?? (state.config.preStreamChatEnabled ?? true));
+    const maxPriorSeed = Math.max(
+      5,
+      Math.min(150, params.maxPreStreamMessages ?? state.config.preStreamChatMaxMessages ?? 45)
+    );
+    const priorSliceEntries: { streamTime: number; comment: any }[] = [];
+    const inSliceComments: any[] = [];
+
     for (const c of dataset.comments) {
       if (!c || c._id === "dummy-end-message") continue;
-      const preComment = isFrameZeroSeededComment(c);
+      const preComment = isFrameZeroSeededComment(c) || isGoLiveMarkerComment(c);
       if (preComment && params.startOffsetSec > 0) {
-        // Subsequent games (Game 2+) or non-zero clips do not inherit broadcast go-live Frame-0 seed
+        // Subsequent games (Game 2+) or non-zero clips never inherit Game 1's go-live divider
+        // or pre-stream [-Xm] age-tagged messages.
         continue;
       }
 
@@ -1264,6 +1577,11 @@ export async function compileChatSlice(
         }
       }
 
+      if (shouldSeedPriorSlice && !preComment && streamTime < params.startOffsetSec) {
+        priorSliceEntries.push({ streamTime, comment: c });
+        continue;
+      }
+
       if (streamTime >= params.startOffsetSec && streamTime <= effectiveEndOffsetSec) {
         const cloned = JSON.parse(JSON.stringify(c));
         if (preComment) {
@@ -1271,17 +1589,57 @@ export async function compileChatSlice(
             Math.max(0.0001, streamTime - params.startOffsetSec).toFixed(4)
           );
         } else {
-          const rel = Math.max(0, streamTime - params.startOffsetSec);
-          cloned.content_offset_seconds = parseFloat(
-            (datasetHasPreStream && params.startOffsetSec === 0
-              ? Math.max(0.02, rel)
-              : rel
-            ).toFixed(3)
-          );
+          const rawRel = Math.max(0, streamTime - params.startOffsetSec);
+          const mappedRel = driftMapper ? driftMapper.mapWallRelToPts(rawRel) : rawRel;
+          cloned.content_offset_seconds = parseFloat(mappedRel.toFixed(3));
         }
-        filteredComments.push(cloned);
+        inSliceComments.push(cloned);
       }
     }
+
+    let seededPriorFrameZero: any[] = [];
+    if (shouldSeedPriorSlice && priorSliceEntries.length > 0) {
+      const prunedPrior = pruneModeratedPriorEntries(
+        priorSliceEntries,
+        Array.isArray(dataset.events) ? dataset.events : [],
+        params.startOffsetSec,
+        resolvedGaps
+      );
+      const keptPrior =
+        prunedPrior.length > maxPriorSeed
+          ? prunedPrior.slice(prunedPrior.length - maxPriorSeed)
+          : prunedPrior;
+
+      seededPriorFrameZero = keptPrior.map((entry, idx) => {
+        const cloned = JSON.parse(JSON.stringify(entry.comment));
+        if (!cloned.event_data || typeof cloned.event_data !== "object") {
+          cloned.event_data = {};
+        }
+        // Invisible Frame-0 seed for Game 2+ / mid-stream slices:
+        // no Go-Live divider, no is_pre_stream flag, and no [-Xm] timestamp prefix.
+        cloned.event_data.is_frame_zero_seed = true;
+        cloned.event_data.raw_slice_offset_seconds = parseFloat(
+          (entry.streamTime - params.startOffsetSec).toFixed(3)
+        );
+        cloned.content_offset_seconds = parseFloat(((idx + 1) * 0.0001).toFixed(4));
+        return cloned;
+      });
+      priorSeedCount = seededPriorFrameZero.length;
+    }
+
+    const clampLiveFloor =
+      seededPriorFrameZero.length > 0 || (datasetHasPreStream && params.startOffsetSec === 0);
+    if (clampLiveFloor) {
+      for (const c of inSliceComments) {
+        if (!isFrameZeroSeededComment(c) && typeof c.content_offset_seconds === "number") {
+          c.content_offset_seconds = parseFloat(
+            Math.max(0.02, c.content_offset_seconds).toFixed(3)
+          );
+        }
+      }
+    }
+
+    filteredComments.push(...seededPriorFrameZero, ...inSliceComments);
   }
 
   const filteredEvents = sliceAndCarryOverBroadcastEvents(
@@ -1295,13 +1653,40 @@ export async function compileChatSlice(
     params.folderPath
   );
 
+  if (driftMapper) {
+    for (const evt of filteredEvents) {
+      if (
+        evt &&
+        !evt.carried_over &&
+        typeof evt.content_offset_seconds === "number" &&
+        evt.content_offset_seconds > 0
+      ) {
+        evt.content_offset_seconds = parseFloat(
+          driftMapper.mapWallRelToPts(evt.content_offset_seconds).toFixed(3)
+        );
+      }
+    }
+  }
+
   const finalDurationSec = Math.max(1, params.durationSec);
+  const clockDriftMeta: SliceClockDriftMetadata | undefined = driftMapper
+    ? {
+        applied: true,
+        mode: driftMapper.mode,
+        totalDriftSec: parseFloat(driftMapper.totalDriftSec.toFixed(3)),
+        ppm: parseFloat(driftMapper.ppm.toFixed(1)),
+        wallClockDurationSec: parseFloat(driftMapper.wallClockDurationSec.toFixed(3)),
+        probedDurationSec: parseFloat(driftMapper.probedDurationSec.toFixed(3)),
+        maxAbsCorrectionSec: parseFloat(driftMapper.maxAbsCorrectionSec.toFixed(3)),
+      }
+    : undefined;
 
   const slicePayload = normalizeTwitchDownloaderSchema(
     {
       ...dataset,
       comments: filteredComments,
       events: filteredEvents,
+      ...(clockDriftMeta ? { clockDrift: clockDriftMeta } : {}),
     },
     {
       channelLogin: params.channelLogin || dataset.streamer?.name,
@@ -1329,6 +1714,8 @@ export async function compileChatSlice(
     eventCount: filteredEvents.length,
     durationSec: finalDurationSec,
     effectiveEndOffsetSec,
+    priorSeedCount,
+    clockDrift: clockDriftMeta,
   };
 }
 

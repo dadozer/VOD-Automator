@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import { spawn, ChildProcess } from "child_process";
 import { Parser } from "m3u8-parser";
-import { state, addLog, updateTask, removeTask, resolveTdPath, getChatRenderDimensionsForGame, cleanChannelName } from "./state";
+import { state, addLog, updateTask, updatePipelineStage, removeTask, resolveTdPath, getChatRenderDimensionsForGame, cleanChannelName, formatLocalDateYYYYMMDD } from "./state";
 import { startChatRenderMultiple, safeParseChatData, repairChatJsonFile, flushPendingChatWrites } from "./chat";
 import {
   hasChatSource,
@@ -10,16 +10,21 @@ import {
   cleanupMasterChatArtifacts,
   writeJsonAtomic,
   loadUnifiedChatDataset,
+  getNegativeSyncTailPadSec,
 } from "./chatCompiler";
 import {
+  readSessionManifestSync,
   detectSessionContainerFromManifest,
+  isSessionHevcOrFmp4FromManifest,
   computeChunkCountForDuration,
   getSignedElapsedDurationBetweenChunks,
   getAverageSegmentDuration,
+  resolveChunkBroadcastOffsetSec,
 } from "./sessionManifest";
-import { ensureFfmpeg, getVideoDurationSeconds } from "./ffmpeg";
+import { ensureFfmpeg, getVideoDurationSeconds, formatCommandForLog } from "./ffmpeg";
 import { twitchAxios, getSourceMediaPlaylistUrl, fetchRecentVods, fetchInitSegmentFromTwitch, inspectMp4InitBuffer } from "./twitch";
-import type { CompilationJobSpec, CaptureMode } from "../types";
+import { tryCreateSeamlessLateJoinBridge } from "./seamlessBridge";
+import type { CompilationJobSpec, CaptureMode, SeamlessGapPatch } from "../types";
 
 // Active FFmpeg processes tracker for clean cancellation
 const activeFfmpegProcesses: Map<string, ChildProcess> = new Map();
@@ -520,11 +525,69 @@ async function processNextStitchJob() {
       const qTask = state.activeTasks[qJob.spec.taskId];
       if (qTask && qTask.status === 'running') {
         const isChatOnlyQueued = (qJob.spec.captureMode || qTask.captureMode) === 'chat_only';
-        updateTask(qJob.spec.taskId, qTask.name || (isChatOnlyQueued ? "Slicing Chat Segments" : "Stitching Video"), `Queued (Position #${idx + 1} in line)...`, "running", false);
+        const queuedMsg = `Queued (Position #${idx + 1} in line)...`;
+        if (qTask.pipelineStages) {
+          updatePipelineStage(qJob.spec.taskId, "remux", {
+            status: "running",
+            detail: queuedMsg,
+            percent: null,
+          });
+        } else {
+          updateTask(qJob.spec.taskId, qTask.name || (isChatOnlyQueued ? "Slicing Chat Segments" : "Stitching Video"), queuedMsg, "running", false);
+        }
       }
     });
     processNextStitchJob();
   }
+}
+
+function formatRemuxSizeShort(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(0)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function formatRemuxDurationShort(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const s = Math.max(1, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${rem}s`;
+  return `${rem}s`;
+}
+
+function getRemuxTrackMeta(
+  folderPath: string,
+  isVodGroup: boolean,
+  containerType: string
+): { badge: string; fps: number } {
+  const manifest = readSessionManifestSync(folderPath);
+  const track = isVodGroup ? manifest?.vodTrack : manifest?.liveTrack;
+  const parts: string[] = [];
+  if (track?.width && track.width > 0 && track?.height && track.height > 0) {
+    parts.push(`${track.width}×${track.height}`);
+  } else if (track?.height && track.height > 0) {
+    parts.push(`${track.height}p`);
+  }
+  const rawCodec = String(track?.codec || "").toLowerCase();
+  if (rawCodec.startsWith("hev") || rawCodec.startsWith("hvc") || rawCodec.includes("hevc") || rawCodec.includes("265")) {
+    parts.push("hevc");
+  } else if (rawCodec.startsWith("av01") || rawCodec.includes("av1")) {
+    parts.push("av1");
+  } else if (rawCodec.startsWith("avc") || rawCodec.includes("264")) {
+    parts.push("h264");
+  } else if (containerType === "fmp4") {
+    parts.push("hevc");
+  } else {
+    parts.push(containerType === "ts" ? "h264" : containerType.toLowerCase());
+  }
+  const fps = track?.fps && Number.isFinite(track.fps) && track.fps > 0 ? track.fps : 60;
+  return { badge: parts.join(" "), fps };
 }
 
 async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]> {
@@ -533,6 +596,61 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
   const type: 'all' | 'live' | 'vod' =
     spec.kind === 'vod_backfill' ? 'vod' : spec.kind === 'folder_recovery' ? 'all' : 'live';
   const generatedChatFiles: string[] = [];
+  let remuxTotalBytes = 0;
+  let remuxTotalDurationSec = 0;
+  let remuxTotalElapsedSec = 0;
+  let remuxTotalFrames = 0;
+  let remuxTrackFps = 60;
+  let remuxFormatBadge = "";
+  let remuxChatMsgs = 0;
+  let remuxChatDurSec = 0;
+
+  const hasPipeline = () => Boolean(state.activeTasks[taskId]?.pipelineStages);
+
+  const pushRemuxProgress = (detail: string, percent: number | null = null, fallbackTitle?: string) => {
+    if (hasPipeline()) {
+      updatePipelineStage(taskId, "remux", { status: "running", detail, percent }, { status: "running" });
+    } else {
+      updateTask(taskId, fallbackTitle || state.activeTasks[taskId]?.name || "Stitching Video", detail, "running", false);
+    }
+  };
+
+  const markRemuxComplete = (captureModeUsed: CaptureMode) => {
+    if (!hasPipeline()) return;
+    let detail = "";
+    const headerDurationSec = captureModeUsed === "chat_only" ? remuxChatDurSec : remuxTotalDurationSec;
+    if (captureModeUsed === "chat_only") {
+      const parts: string[] = [];
+      if (remuxChatMsgs > 0) parts.push(`${remuxChatMsgs.toLocaleString()} msgs`);
+      detail = parts.join(" · ") || "Chat sliced";
+    } else if (remuxTotalBytes > 0) {
+      const parts: string[] = [formatRemuxSizeShort(remuxTotalBytes)];
+      if (remuxFormatBadge) parts.push(remuxFormatBadge);
+      if (remuxTotalElapsedSec > 0) {
+        parts.push(formatRemuxDurationShort(remuxTotalElapsedSec));
+      }
+      if (remuxTotalDurationSec > 0 && remuxTotalElapsedSec >= 0.2) {
+        const avgSpeed = remuxTotalDurationSec / remuxTotalElapsedSec;
+        const avgFps =
+          remuxTotalFrames > 0
+            ? Math.round(remuxTotalFrames / remuxTotalElapsedSec)
+            : Math.round(avgSpeed * remuxTrackFps);
+        if (avgFps > 0) {
+          parts.push(`${avgFps} fps (${avgSpeed.toFixed(1)}x)`);
+        }
+      }
+      detail = parts.filter(Boolean).join(" · ");
+    } else {
+      detail = "Remux complete";
+    }
+    updatePipelineStage(
+      taskId,
+      "remux",
+      { status: "success", detail, percent: 100 },
+      headerDurationSec > 0 ? { segmentDurationSec: headerDurationSec } : undefined
+    );
+  };
+
   try {
     const taskObj = state.activeTasks[taskId];
     const sessionMatching = Object.values(state.activeDownloadSessions).find(s => s.folderPath === folderPath);
@@ -563,10 +681,10 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
       (taskId.includes('_game_') || taskId.includes('_clip_') || taskId.includes('_extension_'));
 
     if (captureMode === 'chat_only' && type !== 'vod') {
-      updateTask(taskId, taskObj?.name || "Slicing Chat Segments", "Slicing chat JSON...");
+      pushRemuxProgress("Slicing chat JSON...", null, taskObj?.name || "Slicing Chat Segments");
       addLog(`[Chat-Only] Finalizing chat segments in ${folderPath}...`);
     } else {
-      updateTask(taskId, taskObj?.name || "Stitching Video", "Scanning sequence files...");
+      pushRemuxProgress("Scanning sequence files...", null, taskObj?.name || "Stitching Video");
       addLog(`[Video] Starting video stitching in ${folderPath} (Job: ${spec.kind})...`);
     }
 
@@ -593,12 +711,17 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
       .sort((a, b) => getChunkIndex(a) - getChunkIndex(b));
 
     const dateMatch = folderPath.match(/_(\d{4}-\d{2}-\d{2})_/);
-    const dateStr = dateMatch ? dateMatch[1] : new Date().toISOString().split('T')[0];
+    const dateStr = dateMatch ? dateMatch[1] : formatLocalDateYYYYMMDD();
 
     // Track successfully verified output files so we only clean up chunks if stitching succeeded
     const successfullyStitchedMp4s: string[] = [];
 
-    const stitchGroup = async (chunkFiles: string[], outputName: string, label: string): Promise<number> => {
+    const stitchGroup = async (
+      chunkFiles: string[],
+      outputName: string,
+      label: string,
+      opts?: { isTempPart?: boolean }
+    ): Promise<number> => {
       if (chunkFiles.length === 0) return 0;
 
       const mp4OutputName = outputName.replace(/\.ts$/, '.mp4');
@@ -607,7 +730,7 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
       const tdPath = resolveTdPath(state.config.tdPath);
       
       const actualFfmpegPath = await ensureFfmpeg(tdPath, (msg) => {
-        updateTask(taskId, msg, `Please wait...`, "running", false);
+        pushRemuxProgress(msg, null, msg);
       });
 
       // Pre-flight check: exclude seq_00000000.ts artifact and empty chunks
@@ -659,7 +782,6 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           '-loglevel', 'error',
           '-i', 'pipe:0',
           '-c', 'copy',
-          '-movflags', '+faststart',
           '-avoid_negative_ts', 'make_zero',
           '-y',
           mp4OutputName
@@ -684,10 +806,14 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
         ];
       }
 
-      updateTask(taskId, `Stitching ${label}`, `Remuxing ${containerType.toUpperCase()} segments with FFmpeg...`);
+      pushRemuxProgress(`Remuxing ${containerType.toUpperCase()} segments...`, null, `Stitching ${label}`);
+
+      const stitchStartWallMs = Date.now();
+      let lastStitchFrames = 0;
 
       const runFfmpegProcess = async (): Promise<void> => {
         return new Promise<void>((resolve, reject) => {
+          addLog(`[FFmpeg Cmd] (cwd: ${folderPath}) ${formatCommandForLog(actualFfmpegPath, ffmpegSpawnArgs)}`);
           const child = spawn(actualFfmpegPath, ffmpegSpawnArgs, { cwd: folderPath });
           activeFfmpegProcesses.set(taskId, child);
 
@@ -736,6 +862,15 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               }
             }
 
+            const frameMatches = str.match(/frame=\s*(\d+)/g);
+            if (frameMatches && frameMatches.length > 0) {
+              const lastRaw = frameMatches[frameMatches.length - 1];
+              const fVal = parseInt(lastRaw.replace(/\D+/g, ''), 10);
+              if (Number.isFinite(fVal) && fVal > lastStitchFrames) {
+                lastStitchFrames = fVal;
+              }
+            }
+
             const timeMatch = str.match(/time=(\d{2}):(\d{2}):(\d{2})/);
             if (timeMatch) {
               const hours = parseInt(timeMatch[1], 10);
@@ -746,7 +881,7 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               if (now - lastUpdateTime > 800) {
                 lastUpdateTime = now;
                 const pct = Math.min(99, Math.max(1, Math.round((currentSec / estimatedTotalSec) * 100)));
-                updateTask(taskId, `Stitching ${label}`, `Remuxing segments: ${pct}%`);
+                pushRemuxProgress(`Remuxing segments · ${pct}%`, pct, `Stitching ${label}`);
               }
             }
           });
@@ -812,23 +947,24 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               }
               await outFd.close();
 
-              // Try remuxing the combined file with FFmpeg faststart
+              // Try remuxing the combined file into a clean standard MP4 container
               let remuxOk = false;
               try {
                 await new Promise<void>((resRemux, rejRemux) => {
-                  const remuxChild = spawn(actualFfmpegPath, [
+                  const remuxArgs = [
                     '-stats', '-loglevel', 'error',
                     '-i', tempConcatPath,
                     '-c', 'copy',
-                    '-movflags', '+faststart',
                     '-y', mp4OutputName
-                  ], { cwd: folderPath });
+                  ];
+                  addLog(`[FFmpeg Cmd] (cwd: ${folderPath}) ${formatCommandForLog(actualFfmpegPath, remuxArgs)}`);
+                  const remuxChild = spawn(actualFfmpegPath, remuxArgs, { cwd: folderPath });
                   remuxChild.on('close', code => code === 0 ? resRemux() : rejRemux(new Error(`Exit code ${code}`)));
                   remuxChild.on('error', rejRemux);
                 });
                 remuxOk = true;
               } catch (remuxErr: any) {
-                addLog(`[Video Fallback] Faststart remux note: ${remuxErr.message}. Utilizing combined fMP4 container directly.`);
+                addLog(`[Video Fallback] Container remux note: ${remuxErr.message}. Utilizing combined fMP4 container directly.`);
                 await fs.promises.rename(tempConcatPath, outputPath);
                 remuxOk = true;
               }
@@ -847,11 +983,21 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
         }
 
         // Verify the stitched MP4 file exists and has size > 0
+        const stitchElapsedSec = Math.max(0.05, (Date.now() - stitchStartWallMs) / 1000);
         const outputStats = await fs.promises.stat(outputPath);
         if (outputStats.size > 1000) {
           const probedDuration = await getVideoDurationSeconds(outputPath, tdPath);
+          if (!opts?.isTempPart) {
+            remuxTotalBytes += outputStats.size;
+            remuxTotalElapsedSec += stitchElapsedSec;
+            if (lastStitchFrames > 0) remuxTotalFrames += lastStitchFrames;
+            if (probedDuration > 0) remuxTotalDurationSec += probedDuration;
+            const trackMeta = getRemuxTrackMeta(folderPath, isVodGroup, containerType);
+            remuxFormatBadge = trackMeta.badge;
+            remuxTrackFps = trackMeta.fps;
+            successfullyStitchedMp4s.push(outputPath);
+          }
           addLog(`[Video] ${label} stitching successful (${containerType.toUpperCase()}). Output size: ${(outputStats.size / (1024 * 1024)).toFixed(2)} MB${probedDuration > 0 ? `, Duration: ${probedDuration.toFixed(2)}s` : ''}.`);
-          successfullyStitchedMp4s.push(outputPath);
           return probedDuration;
         } else {
           throw new Error(`FFmpeg completed but output file ${mp4OutputName} is empty or corrupt (${outputStats.size} bytes).`);
@@ -864,6 +1010,169 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           try {
             await fs.promises.unlink(listFilePath);
           } catch (e) {}
+        }
+      }
+    };
+
+    const concatMp4FilesLossless = async (
+      inputMp4Filenames: string[],
+      outputMp4Name: string,
+      label: string
+    ): Promise<number> => {
+      if (inputMp4Filenames.length === 0) return 0;
+      const tdPath = resolveTdPath(state.config.tdPath);
+      const actualFfmpegPath = await ensureFfmpeg(tdPath, (msg) => {
+        pushRemuxProgress(msg, null, msg);
+      });
+      const outputPath = path.join(folderPath, outputMp4Name);
+      const formatConcatLine = (fileName: string) => `file '${fileName.replace(/'/g, "'\\''")}'`;
+      const listFileName = `concat_prepend_${Date.now()}_${Math.floor(Math.random() * 10000)}.txt`;
+      const listFilePath = path.join(folderPath, listFileName);
+      await fs.promises.writeFile(listFilePath, inputMp4Filenames.map(formatConcatLine).join('\n'), 'utf8');
+
+      const concatArgs = [
+        '-stats',
+        '-loglevel', 'error',
+        '-f', 'concat',
+        '-safe', '0',
+        '-i', listFileName,
+        '-c', 'copy',
+        '-avoid_negative_ts', 'make_zero',
+        '-y',
+        outputMp4Name,
+      ];
+
+      pushRemuxProgress(`Joining prepended segments...`, null, `Concatenating ${label}`);
+      const concatStartWallMs = Date.now();
+      let lastConcatFrames = 0;
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          addLog(`[FFmpeg Cmd] (cwd: ${folderPath}) ${formatCommandForLog(actualFfmpegPath, concatArgs)}`);
+          const child = spawn(actualFfmpegPath, concatArgs, { cwd: folderPath });
+          activeFfmpegProcesses.set(taskId, child);
+
+          let ffmpegErr = '';
+          const nonProgressErrLines: string[] = [];
+          const FFMPEG_TIMEOUT_MS = 30 * 60 * 1000;
+          let isTimedOut = false;
+          let forceKillTimer: NodeJS.Timeout | null = null;
+          const timeoutTimer = setTimeout(() => {
+            isTimedOut = true;
+            activeFfmpegProcesses.delete(taskId);
+            try { child.kill('SIGTERM'); } catch {}
+            forceKillTimer = setTimeout(() => {
+              try { child.kill('SIGKILL'); } catch {}
+            }, 3000);
+            reject(new Error(`FFmpeg lossless concat timed out after 30 minutes.`));
+          }, FFMPEG_TIMEOUT_MS);
+
+          child.stdout?.on('data', () => {});
+          child.stderr?.on('data', (data: any) => {
+            const str = data.toString();
+            ffmpegErr += str;
+            if (ffmpegErr.length > 4000) ffmpegErr = ffmpegErr.slice(-4000);
+            for (const line of str.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (trimmed && !trimmed.startsWith('frame=') && !trimmed.includes('bitrate=')) {
+                nonProgressErrLines.push(trimmed);
+                if (nonProgressErrLines.length > 25) nonProgressErrLines.shift();
+              }
+            }
+            const frameMatches = str.match(/frame=\s*(\d+)/g);
+            if (frameMatches && frameMatches.length > 0) {
+              const fVal = parseInt(frameMatches[frameMatches.length - 1].replace(/\D+/g, ''), 10);
+              if (Number.isFinite(fVal) && fVal > lastConcatFrames) lastConcatFrames = fVal;
+            }
+          });
+
+          child.on('error', (err) => {
+            clearTimeout(timeoutTimer);
+            if (forceKillTimer) clearTimeout(forceKillTimer);
+            activeFfmpegProcesses.delete(taskId);
+            if (isTimedOut) return;
+            reject(new Error(`Failed to spawn FFmpeg concat process: ${err.message}`));
+          });
+
+          child.on('close', (code) => {
+            clearTimeout(timeoutTimer);
+            if (forceKillTimer) clearTimeout(forceKillTimer);
+            activeFfmpegProcesses.delete(taskId);
+            if (isTimedOut) return;
+            if (code === 0) resolve();
+            else {
+              const errDetail = nonProgressErrLines.length > 0 ? nonProgressErrLines.join(' | ') : ffmpegErr.slice(-500);
+              reject(new Error(`FFmpeg lossless concat exited with code ${code}. Error: ${errDetail}`));
+            }
+          });
+        });
+
+        const elapsedSec = Math.max(0.05, (Date.now() - concatStartWallMs) / 1000);
+        const outStats = await fs.promises.stat(outputPath);
+        if (outStats.size <= 1000) {
+          throw new Error(`Concat output ${outputMp4Name} is empty or corrupt (${outStats.size} bytes).`);
+        }
+        const probedDuration = await getVideoDurationSeconds(outputPath, tdPath);
+        remuxTotalBytes += outStats.size;
+        remuxTotalElapsedSec += elapsedSec;
+        if (lastConcatFrames > 0) remuxTotalFrames += lastConcatFrames;
+        if (probedDuration > 0) remuxTotalDurationSec += probedDuration;
+        const manifestContainer = detectSessionContainerFromManifest(folderPath, false) || 'mp4';
+        const trackMeta = getRemuxTrackMeta(folderPath, false, manifestContainer);
+        remuxFormatBadge = trackMeta.badge;
+        remuxTrackFps = trackMeta.fps;
+        successfullyStitchedMp4s.push(outputPath);
+        addLog(`[Video] ${label} lossless prepend concat successful (${inputMp4Filenames.join(' + ')} -> ${outputMp4Name}, ${(outStats.size / (1024 * 1024)).toFixed(2)} MB${probedDuration > 0 ? `, Duration: ${probedDuration.toFixed(2)}s` : ''}).`);
+        return probedDuration;
+      } finally {
+        try { await fs.promises.unlink(listFilePath); } catch {}
+      }
+    };
+
+    const cleanupSupersededSegmentArtifacts = async (
+      sources: Array<{ mp4Filename?: string; chatFilename?: string }>,
+      keepFilenames: Set<string>
+    ) => {
+      const filesToDelete = new Set<string>();
+      let existingFiles: string[] = [];
+      try {
+        existingFiles = await fs.promises.readdir(folderPath);
+      } catch {}
+      const lowerMap = new Map<string, string>();
+      for (const f of existingFiles) lowerMap.set(f.toLowerCase(), f);
+
+      for (const src of sources) {
+        if (src.mp4Filename && !keepFilenames.has(src.mp4Filename.toLowerCase())) {
+          filesToDelete.add(src.mp4Filename);
+        }
+        if (src.chatFilename && !keepFilenames.has(src.chatFilename.toLowerCase())) {
+          filesToDelete.add(src.chatFilename);
+        }
+        const stemSource = src.mp4Filename || src.chatFilename;
+        if (stemSource) {
+          const base = stemSource.replace(/\.(mp4|ts|json)$/i, '');
+          for (const ext of ['.webm', '.mp4', '.mkv']) {
+            const rend = lowerMap.get(`rendered_${base}${ext}`.toLowerCase());
+            if (rend && !keepFilenames.has(rend.toLowerCase())) filesToDelete.add(rend);
+            const mask = lowerMap.get(`rendered_${base}_mask${ext}`.toLowerCase());
+            if (mask && !keepFilenames.has(mask.toLowerCase())) filesToDelete.add(mask);
+          }
+        }
+      }
+
+      if (filesToDelete.size > 0) {
+        let deleted = 0;
+        for (const f of filesToDelete) {
+          try {
+            const fullPath = path.join(folderPath, f);
+            if (fs.existsSync(fullPath)) {
+              await fs.promises.unlink(fullPath);
+              deleted++;
+            }
+          } catch {}
+        }
+        if (deleted > 0) {
+          addLog(`[Video] Cleaned up ${deleted} superseded dead-segment artifact(s) after verified prepend merge.`);
         }
       }
     };
@@ -927,16 +1236,128 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
       }
 
       let pairedChatReady = false;
+      const isResumptionBackfill = Boolean(vodSpec?.isResumptionBackfill);
+      const vodOutMp4Path = path.join(folderPath, vodOutputName.replace(/\.ts$/, '.mp4'));
+
+      // Seamless Late-Join Bridge: if enabled on an active live session, fingerprint the first live
+      // keyframes inside the downloaded VOD, split any prior completed chapters (for Full VOD), and
+      // attach the missed opening losslessly onto session.games[0] so the active game outputs as ONE file.
+      if (
+        vodSpec?.enableSeamlessLateJoin &&
+        !vodStitchError &&
+        probedVodDuration > 0 &&
+        fs.existsSync(vodOutMp4Path) &&
+        session &&
+        !(session as any).isStopped
+      ) {
+        if (session) {
+          flushPendingChatWrites(session);
+        }
+        const lateJoinRes = await tryCreateSeamlessLateJoinBridge({
+          channelLogin,
+          folderPath,
+          rawVodMp4Path: vodOutMp4Path,
+          vodMode: vodSpec.vodMode || 'full',
+          actualVodStartOffsetSec: vodSpec.vodStartOffsetSec || 0,
+          chapters: vodSpec.chapters,
+          chatFilePath: vodChatFilePath,
+          standaloneVodChatPath: fs.existsSync(vodOutChatPath) ? vodOutChatPath : undefined,
+        });
+
+        if (lateJoinRes.matched && lateJoinRes.bridge) {
+          addLog(`[Video] Cleaning up ${targetVodChunks.length} temporary VOD sequence files after seamless late-join attach...`);
+          for (const chunk of targetVodChunks) {
+            try {
+              await fs.promises.unlink(path.join(folderPath, chunk));
+            } catch (e) {}
+          }
+
+          const priorChCount = lateJoinRes.priorChapterMp4Files?.length || 0;
+          const seamlessDetail = `Attached ${Math.round(lateJoinRes.bridge.bridgeDurationSec)}s VOD head seamlessly onto live recording${
+            priorChCount > 0 ? ` (+ ${priorChCount} prior chapter${priorChCount === 1 ? '' : 's'} exported)` : ''
+          }`;
+          if (hasPipeline()) {
+            updatePipelineStage(taskId, "remux", {
+              status: "success",
+              detail: seamlessDetail,
+              percent: 100,
+            });
+          } else {
+            updateTask(taskId, taskObj?.name || "VOD Backfill", seamlessDetail, "success", false);
+          }
+
+          // Only auto-render completed prior chapters now; the active current game will render as ONE continuous file when it finishes
+          const priorChats = lateJoinRes.priorChapterChatFiles || [];
+          if (captureMode !== 'video_only' && priorChats.length > 0 && channelLogin) {
+            const autoRender =
+              vodSpec?.autoRenderOverride !== undefined
+                ? vodSpec.autoRenderOverride
+                : (state.config.channelAutoRender?.[channelLogin] ?? state.config.autoRenderChat ?? false);
+            if (autoRender) {
+              const renderSegs = priorChats.map((chatFile) => {
+                const dim = getChatRenderDimensionsForGame(undefined, chatFile);
+                return { filename: chatFile, width: dim.width, height: dim.height };
+              });
+              addLog(`[Seamless Late-Join] Triggering auto chat render for ${renderSegs.length} completed prior chapter(s)...`);
+              startChatRenderMultiple(channelLogin, folderPath, renderSegs, {
+                autoCompositeOverride: vodSpec?.autoCompositeOverride,
+                pipelineTaskId: hasPipeline() ? taskId : undefined,
+              });
+            }
+          }
+
+          if (!preserveTaskOnSuccess) {
+            removeTask(taskId);
+          }
+          return priorChats;
+        } else {
+          addLog(`[Seamless Late-Join] Falling back to standalone VOD backfill: ${lateJoinRes.reason || 'unmatched'}`);
+        }
+      }
 
       // 1. Check if the standalone VOD chat JSON was already generated directly upon download completion
-      if (captureMode !== 'video_only' && fs.existsSync(vodOutChatPath)) {
+      //    (Skip reuse for resumption backfills so Part 1 always compiles fresh from the live + gap-filled journal)
+      if (captureMode !== 'video_only' && !isResumptionBackfill && fs.existsSync(vodOutChatPath)) {
         try {
           const existingData = safeParseChatData(await fs.promises.readFile(vodOutChatPath, 'utf8'));
           if (existingData && Array.isArray(existingData.comments)) {
+            let needsSave = false;
+            // Align pre-written standalone VOD chat JSON to the actual snapped keyframe start offset
+            // (e.g. 10-second HEVC CMAF VOD segments start at `accumulatedSec <= requestedStartOffsetSec`).
+            const actualStart = vodSpec?.vodStartOffsetSec;
+            const requestedStart = vodSpec?.requestedVodStartOffsetSec;
+            if (
+              typeof actualStart === 'number' &&
+              typeof requestedStart === 'number' &&
+              Number.isFinite(actualStart) &&
+              Number.isFinite(requestedStart) &&
+              requestedStart > actualStart &&
+              requestedStart - actualStart >= 0.25 &&
+              requestedStart - actualStart <= 30
+            ) {
+              const keyframeShiftSec = requestedStart - actualStart;
+              for (const c of existingData.comments) {
+                if (
+                  c &&
+                  c._id !== 'dummy-end-message' &&
+                  !c.event_data?.is_frame_zero_seed &&
+                  !c.event_data?.is_pre_stream &&
+                  !c.event_data?.is_go_live_marker &&
+                  typeof c.content_offset_seconds === 'number'
+                ) {
+                  c.content_offset_seconds = parseFloat((c.content_offset_seconds + keyframeShiftSec).toFixed(3));
+                }
+              }
+              addLog(`[VOD Chat] Aligned standalone backfill chat by +${keyframeShiftSec.toFixed(2)}s to match VOD keyframe boundary (${actualStart.toFixed(1)}s vs requested ${requestedStart.toFixed(1)}s).`);
+              needsSave = true;
+            }
             // Update with true probed video duration if available to ensure exact length parity (Rule 9)
             if (probedVodDuration > 0 && existingData.video) {
               existingData.video.end = probedVodDuration;
               existingData.video.length = probedVodDuration;
+              needsSave = true;
+            }
+            if (needsSave) {
               await writeJsonAtomic(vodOutChatPath, existingData);
             }
             addLog(`[VOD Chat] Standalone paired chat file ready: ${vodJsonOutputName} (${existingData.comments.length} messages, duration: ${existingData.video?.length || 0}s).`);
@@ -945,7 +1366,7 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
         } catch (e) {}
       }
 
-      // 2. If not already written, slice from the unified chat journal/master dataset as fallback
+      // 2. If not already written (or if resumption backfill), slice from the unified live + gap-filled journal
       if (captureMode !== 'video_only' && !pairedChatReady && vodChatFilePath && hasChatSource(vodChatFilePath)) {
         try {
           if (session) {
@@ -958,6 +1379,9 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
             ? probedVodDuration
             : Math.max(1, Math.round(targetVodChunks.length * fallbackChunkDur));
 
+          const isVodHevc = isSessionHevcOrFmp4FromManifest(folderPath, true) ?? Boolean(session?.isFmp4);
+          const vodTrailingSyncPadSec = getNegativeSyncTailPadSec(isVodHevc);
+
           const sliceResult = await compileChatSlice({
             sourceChatFilePath: vodChatFilePath,
             outputFilePath: vodOutChatPath,
@@ -968,16 +1392,47 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
             endOffsetSec: vodStartOffsetSec + effectiveVodDurationSec,
             durationSec: effectiveVodDurationSec,
             gameName: vodGameName,
-            expandEndToMaxComment: true,
+            // For mid-stream resumption backfills, keep Part 1's chat strictly bounded to its probed
+            // video length so ongoing Part 2 live chat does not stretch Part 1's chat timeline.
+            expandEndToMaxComment: !isResumptionBackfill,
+            seedPriorSliceMessages: state.config.preStreamChatEnabled ?? true,
+            maxPreStreamMessages: state.config.preStreamChatMaxMessages ?? 45,
+            trailingSyncPadSec: vodTrailingSyncPadSec,
           });
 
           if (sliceResult) {
-            addLog(`[VOD Chat] Generated paired chat file: ${vodJsonOutputName} (${sliceResult.commentCount}/${sliceResult.totalSourceComments} messages, duration: ${sliceResult.durationSec}s, range: ${vodStartOffsetSec}s - ${sliceResult.effectiveEndOffsetSec.toFixed(1)}s)`);
+            const seedNote = sliceResult.priorSeedCount ? `, ${sliceResult.priorSeedCount} Frame-0 prior msgs` : "";
+            addLog(`[VOD Chat] Generated paired chat file: ${vodJsonOutputName} (${sliceResult.commentCount}/${sliceResult.totalSourceComments} messages${seedNote}, duration: ${sliceResult.durationSec}s, range: ${vodStartOffsetSec}s - ${sliceResult.effectiveEndOffsetSec.toFixed(1)}s)`);
             pairedChatReady = true;
           }
         } catch (chatErr: any) {
           addLog(`[VOD Chat] Non-fatal error creating paired VOD chat file: ${chatErr.message}`);
         }
+      }
+
+      // Track current-game Part 1 backfill files so a subsequent interruption in the same game can
+      // cleanly supersede them and guarantee at most 2 video files total.
+      if (
+        session &&
+        !vodSpec?.customOutputBaseName &&
+        (isResumptionBackfill ||
+          vodSpec?.vodMode === 'current_game' ||
+          (vodSpec?.vodMode === 'full' && (!session.games || session.games.length <= 1)))
+      ) {
+        const trackedPaths: string[] = [];
+        if (!vodStitchError && fs.existsSync(vodOutMp4Path)) {
+          trackedPaths.push(vodOutMp4Path);
+        }
+        if (pairedChatReady && fs.existsSync(vodOutChatPath)) {
+          trackedPaths.push(vodOutChatPath);
+        }
+        if (trackedPaths.length > 0) {
+          session.lastPart1BackfillPaths = trackedPaths;
+        }
+      }
+
+      if (!vodStitchError && probedVodDuration > 0) {
+        markRemuxComplete(captureMode);
       }
 
       // Check if auto-render is explicitly requested on the job or enabled for this channel / globally
@@ -999,7 +1454,15 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               }
             : getChatRenderDimensionsForGame(vodGameName, vodJsonOutputName);
           addLog(`[VOD Chat] Triggering chat render for VOD output: ${vodJsonOutputName} (${resDim.width}x${resDim.height}${resDim.isCustomProfile ? ` via profile "${resDim.matchedProfile}"` : ''})`);
-          startChatRenderMultiple(channelLogin, folderPath, [{ filename: vodJsonOutputName, width: resDim.width, height: resDim.height }]);
+          startChatRenderMultiple(
+            channelLogin,
+            folderPath,
+            [{ filename: vodJsonOutputName, width: resDim.width, height: resDim.height }],
+            {
+              autoCompositeOverride: vodSpec?.autoCompositeOverride,
+              pipelineTaskId: hasPipeline() ? taskId : undefined,
+            }
+          );
         }
       }
 
@@ -1080,6 +1543,8 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
             const gapAdjustments = session?.gapAdjustments || specGapAdjustments || [];
             const outChatPath = path.join(folderPath, chatOutputName);
 
+            const isLiveHevcCustomChatOnly =
+              isSessionHevcOrFmp4FromManifest(folderPath, false) ?? Boolean(session?.isFmp4);
             const sliceResult = await compileChatSlice({
               sourceChatFilePath: chatFilePath,
               outputFilePath: outChatPath,
@@ -1094,15 +1559,22 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               baseOffsetSec,
               baseSeq,
               avgChunkDur,
+              seedPriorSliceMessages: state.config.preStreamChatEnabled ?? true,
+              maxPreStreamMessages: state.config.preStreamChatMaxMessages ?? 45,
+              trailingSyncPadSec: getNegativeSyncTailPadSec(isLiveHevcCustomChatOnly),
             });
 
             if (sliceResult) {
               generatedChatFiles.push(path.basename(outChatPath));
-              addLog(`[Chat-Only Split] Sliced custom chat (${customExportMode}) -> ${outChatPath} (${sliceResult.commentCount} messages, ${sliceResult.eventCount} events, ${actualVideoDurationSec}s)`);
+              remuxChatMsgs += sliceResult.commentCount;
+              remuxChatDurSec += actualVideoDurationSec;
+              const seedNote = sliceResult.priorSeedCount ? `, ${sliceResult.priorSeedCount} Frame-0 prior msgs` : "";
+              addLog(`[Chat-Only Split] Sliced custom chat (${customExportMode}) -> ${outChatPath} (${sliceResult.commentCount} messages${seedNote}, ${sliceResult.eventCount} events, ${actualVideoDurationSec}s)`);
             }
           } catch (err: any) {
             addLog(`[Chat-Only Split] Error slicing custom chat: ${err.message}`);
           }
+          markRemuxComplete(captureMode);
           if (!preserveTaskOnSuccess) removeTask(taskId);
           return generatedChatFiles;
         }
@@ -1123,10 +1595,23 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           for (let i = 0; i < games.length; i++) {
             if (targetGameIdxSpec !== undefined && targetGameIdxSpec !== i) continue;
             if (!isMidStreamExport && games[i].isExported) continue;
+            if (games[i].mergedIntoNextGame && targetGameIdxSpec !== i) continue;
 
             const game = games[i];
             const nextGame = games[i + 1];
             const cleanName = game.gameName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
+            const prependSources = Array.isArray(game.prependSources) && game.prependSources.length > 0
+              ? game.prependSources.map((src) => {
+                  const refGame = games[src.sourceGameIndex];
+                  return {
+                    ...src,
+                    mp4Filename: refGame?.exportedMp4Name || src.mp4Filename,
+                    chatFilename: refGame?.exportedChatName || src.chatFilename,
+                    sourceEndChunk: (refGame?.endChunk !== undefined && refGame.endChunk >= 0) ? refGame.endChunk : src.sourceEndChunk,
+                  };
+                })
+              : [];
+            const firstPrepend = prependSources[0];
 
             try {
               const baseOffsetSec = session?.initialJoinOffsetSec ?? specInitialJoinOffsetSec ?? 0;
@@ -1138,7 +1623,15 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               const trailBufSec = game.overrideBuffer ? 0 : (bufferMins * 60);
 
               let videoStartOffset = baseOffsetSec;
-              if (i > 0) {
+              if (firstPrepend) {
+                if (firstPrepend.sourceGameIndex === 0) {
+                  videoStartOffset = baseOffsetSec;
+                } else if (broadcastStartMs && firstPrepend.sourceStartTimeMs && firstPrepend.sourceStartTimeMs >= broadcastStartMs) {
+                  videoStartOffset = Math.max(0, (firstPrepend.sourceStartTimeMs - broadcastStartMs) / 1000);
+                } else {
+                  videoStartOffset = Math.max(0, firstPrepend.sourceStartTimeOffset || baseOffsetSec);
+                }
+              } else if (i > 0) {
                 if (broadcastStartMs && game.startTimeMs && game.startTimeMs >= broadcastStartMs) {
                   videoStartOffset = Math.max(0, ((game.startTimeMs - broadcastStartMs) / 1000) - leadBufSec);
                 } else {
@@ -1172,6 +1665,8 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               const gapAdjustments = session?.gapAdjustments || specGapAdjustments || [];
               const outChatPath = path.join(folderPath, `${i + 1}_${cleanName}_${dateStr}.json`);
 
+              const isLiveHevcChatOnly =
+                isSessionHevcOrFmp4FromManifest(folderPath, false) ?? Boolean(session?.isFmp4);
               const sliceResult = await compileChatSlice({
                 sourceChatFilePath: chatFilePath,
                 outputFilePath: outChatPath,
@@ -1186,16 +1681,28 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
                 baseOffsetSec,
                 baseSeq,
                 avgChunkDur,
-                includePreStreamSeed: i === 0,
+                includePreStreamSeed: i === 0 || firstPrepend?.sourceGameIndex === 0,
+                seedPriorSliceMessages: state.config.preStreamChatEnabled ?? true,
                 maxPreStreamMessages: state.config.preStreamChatMaxMessages ?? 45,
+                trailingSyncPadSec: getNegativeSyncTailPadSec(isLiveHevcChatOnly),
               });
 
               if (!sliceResult) {
                 throw new Error("Unable to compile valid chat slice from session dataset");
               }
 
-              generatedChatFiles.push(path.basename(outChatPath));
-              addLog(`[Chat-Only Split] Sliced chat for ${game.gameName} -> ${outChatPath} (${sliceResult.commentCount} messages, ${sliceResult.eventCount} events, ${actualDurationSec}s, range ${videoStartOffset.toFixed(1)}s - ${videoEndOffset.toFixed(1)}s)`);
+              if (sliceResult) {
+                const outChatBasename = path.basename(outChatPath);
+                game.exportedChatName = outChatBasename;
+                generatedChatFiles.push(outChatBasename);
+                remuxChatMsgs += sliceResult.commentCount;
+                remuxChatDurSec += actualDurationSec;
+                const seedNote = sliceResult.priorSeedCount ? `, ${sliceResult.priorSeedCount} Frame-0 prior msgs` : "";
+                addLog(`[Chat-Only Split] Sliced chat for ${game.gameName} -> ${outChatPath} (${sliceResult.commentCount} messages${seedNote}, ${sliceResult.eventCount} events, ${actualDurationSec}s, range ${videoStartOffset.toFixed(1)}s - ${videoEndOffset.toFixed(1)}s)`);
+                if (prependSources.length > 0) {
+                  await cleanupSupersededSegmentArtifacts(prependSources, new Set([outChatBasename.toLowerCase()]));
+                }
+              }
             } catch (err: any) {
               anyChatOnlySliceError = true;
               addLog(`[Chat-Only Split] Error processing game chat ${cleanName}: ${err.message}`);
@@ -1214,6 +1721,7 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           }
         }
 
+        markRemuxComplete(captureMode);
         if (!preserveTaskOnSuccess) removeTask(taskId);
         return generatedChatFiles;
       }
@@ -1289,24 +1797,25 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           const targetGame = (targetGameIdx !== undefined && games[targetGameIdx])
             ? games[targetGameIdx]
             : games.find(g => g.gameName === specGameName);
+          const gapAdjustments = session?.gapAdjustments || specGapAdjustments || [];
 
-          let videoStartOffset = Math.max(
-            0,
-            baseOffsetSec + Math.max(0, getSignedElapsedDurationBetweenChunks(folderPath, baseSeq, firstChunkInVideo, avgChunkDur))
-          );
-          if (targetGame && targetGameIdx !== undefined && targetGameIdx > 0 && broadcastStartMs && targetGame.startTimeMs && targetGame.startTimeMs >= broadcastStartMs) {
-            const gameSwitchOffsetSec = (targetGame.startTimeMs - broadcastStartMs) / 1000;
-            const deltaSec = getSignedElapsedDurationBetweenChunks(folderPath, targetGame.startChunk, firstChunkInVideo, avgChunkDur);
-            videoStartOffset = Math.max(0, gameSwitchOffsetSec + deltaSec);
-          } else if (targetGame && targetGame.startTimeOffset !== undefined && targetGame.startTimeOffset > 0 && targetGame.startChunk > 0) {
-            const deltaSec = getSignedElapsedDurationBetweenChunks(folderPath, targetGame.startChunk, firstChunkInVideo, avgChunkDur);
-            videoStartOffset = Math.max(0, targetGame.startTimeOffset + deltaSec);
-          }
+          const resolvedStart = resolveChunkBroadcastOffsetSec({
+            folderPath,
+            baseSeq,
+            targetSeq: firstChunkInVideo,
+            baseOffsetSec,
+            broadcastStartMs,
+            fallbackAvgDur: avgChunkDur,
+            gapAdjustments,
+          });
+          const videoStartOffset = resolvedStart.offsetSec;
+          addLog(`[Chat Split] Anchored custom slice start offset via ${resolvedStart.source}: ${videoStartOffset.toFixed(2)}s (firstChunk: ${firstChunkInVideo}, baseSeq: ${baseSeq}, joinOffset: ${baseOffsetSec}s, avgChunk: ${avgChunkDur.toFixed(3)}s)`);
 
           const videoEndOffset = videoStartOffset + actualVideoDurationSec;
-          const gapAdjustments = session?.gapAdjustments || specGapAdjustments || [];
           const outChatPath = path.join(folderPath, chatOutputName);
 
+          const isLiveHevcCustom =
+            isSessionHevcOrFmp4FromManifest(folderPath, false) ?? Boolean(session?.isFmp4);
           const sliceResult = await compileChatSlice({
             sourceChatFilePath: chatFilePath,
             outputFilePath: outChatPath,
@@ -1321,11 +1830,19 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
             baseOffsetSec,
             baseSeq,
             avgChunkDur,
+            seedPriorSliceMessages: state.config.preStreamChatEnabled ?? true,
+            maxPreStreamMessages: state.config.preStreamChatMaxMessages ?? 45,
+            chunkSeqs: customChunks.map(getChunkIndex),
+            trailingSyncPadSec: getNegativeSyncTailPadSec(isLiveHevcCustom),
           });
 
           if (sliceResult) {
             generatedChatFiles.push(path.basename(outChatPath));
-            addLog(`[Chat Split] Sliced chat for custom export -> ${outChatPath} (${sliceResult.commentCount} messages, ${sliceResult.eventCount} events, ${actualVideoDurationSec.toFixed(1)}s)`);
+            const seedNote = sliceResult.priorSeedCount ? `, ${sliceResult.priorSeedCount} Frame-0 prior msgs` : "";
+            const driftNote = sliceResult.clockDrift?.applied
+              ? `, clock drift compensated via ${sliceResult.clockDrift.mode}: ${sliceResult.clockDrift.totalDriftSec > 0 ? "-" : "+"}${Math.abs(sliceResult.clockDrift.totalDriftSec).toFixed(2)}s (${sliceResult.clockDrift.ppm.toFixed(0)} PPM)`
+              : "";
+            addLog(`[Chat Split] Sliced chat for custom export -> ${outChatPath} (${sliceResult.commentCount} messages${seedNote}, ${sliceResult.eventCount} events, ${actualVideoDurationSec.toFixed(1)}s${driftNote})`);
           }
         } catch (err: any) {
           addLog(`[Chat Split] Error processing custom chat slice: ${err.message}`);
@@ -1363,23 +1880,67 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
         }
       }
 
+      markRemuxComplete(captureMode);
       return generatedChatFiles;
     }
 
     let anyGameChatSliceFailed = false;
 
-    if (games.length > 0 && activeChunkList.length > 0) {
+    const specGapPatches: SeamlessGapPatch[] =
+      liveSpec?.gapPatches && liveSpec.gapPatches.length > 0
+        ? liveSpec.gapPatches
+        : session?.gapPatches || [];
+
+    const hasAnyPrependSources = games.some(
+      (g) => Array.isArray(g.prependSources) && g.prependSources.length > 0
+    );
+    const hasAnyLateJoinBridge = games.some((g) =>
+      Boolean(g.lateJoinBridge?.mp4Filename && fs.existsSync(path.join(folderPath, g.lateJoinBridge.mp4Filename)))
+    );
+    if (games.length > 0 && (activeChunkList.length > 0 || hasAnyPrependSources || hasAnyLateJoinBridge)) {
       addLog(`[Video] Detected ${games.length} game segments. Slicing with ${bufferMins}-minute boundaries...`);
 
       for (let i = 0; i < games.length; i++) {
         if (targetGameIdxSpec !== undefined && targetGameIdxSpec !== i) continue;
         if (!isMidStreamExport && games[i].isExported) continue;
+        if (games[i].mergedIntoNextGame && targetGameIdxSpec !== i) continue;
 
         const game = games[i];
         const nextGame = games[i + 1];
         const cleanName = game.gameName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
         
         const videoOutputName = `${i + 1}_${cleanName}_${dateStr}.ts`;
+        const finalMp4Name = videoOutputName.replace(/\.ts$/, '.mp4');
+
+        // Resolve any queued prepended segments (refreshing mp4Filename & endChunk if the prior segment finished remuxing after queuing)
+        const resolvedPrepends =
+          Array.isArray(game.prependSources) && game.prependSources.length > 0
+            ? game.prependSources.map((src) => {
+                const refGame = games[src.sourceGameIndex];
+                return {
+                  ...src,
+                  mp4Filename: refGame?.exportedMp4Name || src.mp4Filename,
+                  chatFilename: refGame?.exportedChatName || src.chatFilename,
+                  sourceEndChunk:
+                    refGame?.endChunk !== undefined && refGame.endChunk >= 0
+                      ? refGame.endChunk
+                      : src.sourceEndChunk,
+                };
+              })
+            : [];
+        const existingPrependMp4s = resolvedPrepends
+          .map((src) => src.mp4Filename)
+          .filter((name): name is string => Boolean(name && fs.existsSync(path.join(folderPath, name))));
+        const usePrependMerge = resolvedPrepends.length > 0 && existingPrependMp4s.length > 0;
+        const firstPrepend = usePrependMerge ? resolvedPrepends[0] : undefined;
+        const lastPrepend = usePrependMerge ? resolvedPrepends[resolvedPrepends.length - 1] : undefined;
+
+        const lateJoinBridge = game.lateJoinBridge;
+        const hasLateJoinBridge = Boolean(
+          !usePrependMerge &&
+          lateJoinBridge?.mp4Filename &&
+          fs.existsSync(path.join(folderPath, lateJoinBridge.mp4Filename))
+        );
         
         const leadBufSec = ((game.customLeadingBufferMins !== undefined && Number.isFinite(game.customLeadingBufferMins) && game.customLeadingBufferMins >= 0)
           ? game.customLeadingBufferMins
@@ -1389,10 +1950,19 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           ? computeChunkCountForDuration(folderPath, nextGame.startChunk, CHAT_BUFFER_SEC, 'forward')
           : 0;
 
-        let startIdx = i === 0 ? 0 : Math.max(0, game.startChunk - gameLeadingBufferChunks);
+        let startIdx = usePrependMerge && lastPrepend
+          ? lastPrepend.sourceEndChunk + 1
+          : hasLateJoinBridge && lateJoinBridge
+          ? lateJoinBridge.firstLiveSeqMatched
+          : i === 0
+          ? 0
+          : Math.max(0, game.startChunk - gameLeadingBufferChunks);
         // Rule 8: preserve all recorded buffer chunks up to min(lastChunk, nextGame.startChunk + trailingBufferChunks)
+        const maxLiveChunkIdx = activeChunkList.length > 0
+          ? getChunkIndex(activeChunkList[activeChunkList.length - 1])
+          : startIdx;
         let endIdx = nextGame 
-          ? Math.min(getChunkIndex(activeChunkList[activeChunkList.length - 1]), nextGame.startChunk + trailingBufferChunks)
+          ? Math.min(maxLiveChunkIdx, nextGame.startChunk + trailingBufferChunks)
           : Infinity;
 
         const gameChunks = activeChunkList.filter(f => {
@@ -1400,21 +1970,127 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
           return idx >= startIdx && idx <= endIdx;
         });
 
+        // Locate verified lossless mid-recording gap bridges strictly inside this game's chunk span
+        const effectiveSpanStart = gameChunks.length > 0 ? getChunkIndex(gameChunks[0]) : startIdx;
+        const effectiveSpanEnd = gameChunks.length > 0 ? getChunkIndex(gameChunks[gameChunks.length - 1]) : endIdx;
+        const readyGameGapPatches = specGapPatches
+          .filter(
+            (p) =>
+              p.status === 'ready' &&
+              Boolean(p.bridgeMp4Filename) &&
+              p.preGapSeq >= effectiveSpanStart &&
+              p.postGapSeq <= effectiveSpanEnd &&
+              fs.existsSync(path.join(folderPath, p.bridgeMp4Filename!))
+          )
+          .sort((a, b) => a.preGapSeq - b.preGapSeq);
+
+        const useBridgeConcat = usePrependMerge || hasLateJoinBridge || readyGameGapPatches.length > 0;
+
         if (gameChunks.length > 0) {
           game.endChunk = getChunkIndex(gameChunks[gameChunks.length - 1]);
+        } else if (lastPrepend) {
+          game.endChunk = lastPrepend.sourceEndChunk;
         }
 
         let gameDuration = 0;
         let stitchError: Error | null = null;
         try {
-          gameDuration = await stitchGroup(gameChunks, videoOutputName, `Game ${i + 1} (${game.gameName})`);
+          if (useBridgeConcat) {
+            const concatInputs: string[] = [];
+            const tempRunMp4s: string[] = [];
+            try {
+              if (usePrependMerge) {
+                concatInputs.push(...existingPrependMp4s);
+              } else if (hasLateJoinBridge && lateJoinBridge) {
+                concatInputs.push(lateJoinBridge.mp4Filename);
+                addLog(`[Seamless Late-Join] Prepending verified VOD head ${lateJoinBridge.mp4Filename} (${lateJoinBridge.bridgeDurationSec.toFixed(1)}s) onto Game ${i + 1} (${game.gameName}).`);
+              }
+
+              if (readyGameGapPatches.length > 0 && gameChunks.length > 0) {
+                addLog(`[Seamless Bridge] Interleaving ${readyGameGapPatches.length} verified lossless VOD gap bridge(s) into Game ${i + 1} (${game.gameName})...`);
+                let cursorMinSeq = -Infinity;
+                for (let pIdx = 0; pIdx < readyGameGapPatches.length; pIdx++) {
+                  const patch = readyGameGapPatches[pIdx];
+                  const runChunks = gameChunks.filter((f) => {
+                    const idx = getChunkIndex(f);
+                    return idx >= cursorMinSeq && idx <= patch.preGapSeq;
+                  });
+                  if (runChunks.length > 0) {
+                    const tempRunBase = `temp_gap_run_${i + 1}_${pIdx}_${Date.now()}`;
+                    const tempRunMp4 = `${tempRunBase}.mp4`;
+                    await stitchGroup(
+                      runChunks,
+                      `${tempRunBase}.ts`,
+                      `Game ${i + 1} (${game.gameName} Live Run ${pIdx + 1})`,
+                      { isTempPart: true }
+                    );
+                    if (fs.existsSync(path.join(folderPath, tempRunMp4))) {
+                      tempRunMp4s.push(tempRunMp4);
+                      concatInputs.push(tempRunMp4);
+                    }
+                  }
+                  if (patch.bridgeMp4Filename) {
+                    concatInputs.push(patch.bridgeMp4Filename);
+                  }
+                  cursorMinSeq = patch.postGapSeq;
+                }
+                const tailChunks = gameChunks.filter((f) => getChunkIndex(f) >= cursorMinSeq);
+                if (tailChunks.length > 0) {
+                  const tempTailBase = `temp_gap_tail_${i + 1}_${Date.now()}`;
+                  const tempTailMp4 = `${tempTailBase}.mp4`;
+                  await stitchGroup(
+                    tailChunks,
+                    `${tempTailBase}.ts`,
+                    `Game ${i + 1} (${game.gameName} Live Tail)`,
+                    { isTempPart: true }
+                  );
+                  if (fs.existsSync(path.join(folderPath, tempTailMp4))) {
+                    tempRunMp4s.push(tempTailMp4);
+                    concatInputs.push(tempTailMp4);
+                  }
+                }
+              } else if (gameChunks.length > 0) {
+                const tempTailBase = `temp_bridge_tail_${i + 1}_${Date.now()}`;
+                const tempTailMp4 = `${tempTailBase}.mp4`;
+                await stitchGroup(
+                  gameChunks,
+                  `${tempTailBase}.ts`,
+                  `Game ${i + 1} (${game.gameName} Live Tail)`,
+                  { isTempPart: true }
+                );
+                if (fs.existsSync(path.join(folderPath, tempTailMp4))) {
+                  tempRunMp4s.push(tempTailMp4);
+                  concatInputs.push(tempTailMp4);
+                }
+              }
+
+              gameDuration = await concatMp4FilesLossless(
+                concatInputs,
+                finalMp4Name,
+                `Game ${i + 1} (${game.gameName})`
+              );
+            } finally {
+              for (const tmpName of tempRunMp4s) {
+                try {
+                  const p = path.join(folderPath, tmpName);
+                  if (fs.existsSync(p)) await fs.promises.unlink(p);
+                } catch {}
+              }
+            }
+          } else {
+            gameDuration = await stitchGroup(gameChunks, videoOutputName, `Game ${i + 1} (${game.gameName})`);
+          }
         } catch (err: any) {
           stitchError = err;
           addLog(`[Video Warning] Video stitching failed for Game ${i + 1} (${game.gameName}): ${err.message}. Proceeding with chat slicing...`);
         }
 
-        // Once a game is spliced, compiled, and verified (stitchGroup guarantees valid output),
-        // delete .ts segments that will no longer be used (i.e. not in the buffer for the next segment)
+        if (!stitchError && gameDuration > 0) {
+          game.exportedMp4Name = finalMp4Name;
+        }
+
+        // Once a game is spliced, compiled, and verified (stitchGroup / concatMp4FilesLossless guarantees valid output),
+        // delete .ts segments and consumed bridge MP4s that will no longer be used (preserving nextGame's leading buffer!)
         if (!stitchError && gameDuration > 0) {
           try {
             const currentDirFiles = await fs.promises.readdir(folderPath);
@@ -1447,8 +2123,18 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
                 }
                 addLog(`[Video] Cleaned up ${deletedCount} obsolete .ts sequence files.`);
               }
+
+              // Only unlink consumed gap bridges that fall strictly before nextGame's leading buffer
+              for (const patch of readyGameGapPatches) {
+                if (patch.bridgeMp4Filename && patch.postGapSeq < nextBufferStartIdx) {
+                  try {
+                    const bp = path.join(folderPath, patch.bridgeMp4Filename);
+                    if (fs.existsSync(bp)) await fs.promises.unlink(bp);
+                  } catch {}
+                }
+              }
             } else if (!isMidStreamExport) {
-              // Final game of the broadcast: purge all chunks up to endIdx
+              // Final game of the broadcast: purge all chunks up to endIdx and consumed gap bridges
               for (const file of currentDirFiles) {
                 if (file.startsWith('seq_') && file.endsWith('.ts')) {
                   const idx = getChunkIndex(file);
@@ -1469,6 +2155,26 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
                 }
                 addLog(`[Video] Cleaned up ${deletedCount} completed .ts sequence files.`);
               }
+
+              for (const patch of readyGameGapPatches) {
+                if (patch.bridgeMp4Filename) {
+                  try {
+                    const bp = path.join(folderPath, patch.bridgeMp4Filename);
+                    if (fs.existsSync(bp)) await fs.promises.unlink(bp);
+                  } catch {}
+                }
+              }
+            }
+
+            if (
+              hasLateJoinBridge &&
+              lateJoinBridge &&
+              lateJoinBridge.mp4Filename.toLowerCase() !== finalMp4Name.toLowerCase()
+            ) {
+              try {
+                const ljp = path.join(folderPath, lateJoinBridge.mp4Filename);
+                if (fs.existsSync(ljp)) await fs.promises.unlink(ljp);
+              } catch {}
             }
           } catch (delErr: any) {
             addLog(`[Video] Non-fatal error cleaning up obsolete sequence files: ${delErr.message}`);
@@ -1478,46 +2184,98 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
         }
 
         // Split Chat File (skip in video_only mode)
+        let mergedChatBasename: string | null = null;
         if (captureMode !== 'video_only' && chatFilePath && hasChatSource(chatFilePath)) {
           try {
             if (session) {
               flushPendingChatWrites(session);
             }
 
-            const firstChunkInVideo = gameChunks.length > 0 ? getChunkIndex(gameChunks[0]) : game.startChunk;
-            const lastChunkInVideo = gameChunks.length > 0 ? getChunkIndex(gameChunks[gameChunks.length - 1]) : firstChunkInVideo;
-            const fallbackGameDur = gameChunks.length > 0
-              ? Math.max(1, Math.round(Math.abs(getSignedElapsedDurationBetweenChunks(folderPath, firstChunkInVideo, lastChunkInVideo + 1, 2.0))))
-              : 1;
-            const actualVideoDurationSec = gameDuration > 0 ? gameDuration : fallbackGameDur;
-            const avgChunkDur = gameChunks.length > 0 ? (actualVideoDurationSec / gameChunks.length) : getAverageSegmentDuration(folderPath, 2.0);
+            const firstChunkInVideo = firstPrepend
+              ? firstPrepend.sourceStartChunk
+              : gameChunks.length > 0
+              ? getChunkIndex(gameChunks[0])
+              : game.startChunk;
+            const lastChunkInVideo =
+              gameChunks.length > 0
+                ? getChunkIndex(gameChunks[gameChunks.length - 1])
+                : lastPrepend
+                ? lastPrepend.sourceEndChunk
+                : firstChunkInVideo;
 
-            // Accurate start offset determination anchored to real presentation timeline + SegmentTimelineIndex
+            let fullChunkSeqs: number[];
+            if (firstPrepend && lastChunkInVideo >= firstChunkInVideo) {
+              const spanCount = Math.min(200000, lastChunkInVideo - firstChunkInVideo + 1);
+              fullChunkSeqs = new Array<number>(spanCount);
+              for (let k = 0; k < spanCount; k++) {
+                fullChunkSeqs[k] = firstChunkInVideo + k;
+              }
+            } else {
+              fullChunkSeqs = gameChunks.map(getChunkIndex);
+            }
+
+            const fallbackGameDur =
+              fullChunkSeqs.length > 0
+                ? Math.max(
+                    1,
+                    Math.round(
+                      Math.abs(
+                        getSignedElapsedDurationBetweenChunks(
+                          folderPath,
+                          firstChunkInVideo,
+                          lastChunkInVideo + 1,
+                          2.0
+                        )
+                      )
+                    )
+                  )
+                : 1;
+            const actualVideoDurationSec = gameDuration > 0 ? gameDuration : fallbackGameDur;
+            const avgChunkDur =
+              fullChunkSeqs.length > 0 && !hasLateJoinBridge
+                ? actualVideoDurationSec / fullChunkSeqs.length
+                : getAverageSegmentDuration(folderPath, 2.0);
+
+            // Accurate start offset determination anchored directly to real chunk PDT / #EXTINF timeline
+            // (never wall-clock Date.now(), which would bake HLS pipeline latency into Game 2+ and double-apply syncOffset)
             const baseOffsetSec = session?.initialJoinOffsetSec ?? specInitialJoinOffsetSec ?? 0;
             const baseSeq = session?.firstSeqNum ?? specFirstSeqNum ?? (activeChunkList.length > 0 ? getChunkIndex(activeChunkList[0]) : 0);
             const broadcastStartMs = session?.streamCreatedAtMs || session?.videoStartTimeMs || specStreamCreatedAtMs;
-            let videoStartOffset = Math.max(
-              0,
-              baseOffsetSec + Math.max(0, getSignedElapsedDurationBetweenChunks(folderPath, baseSeq, firstChunkInVideo, avgChunkDur))
-            );
+            const rawGapAdjustments = session?.gapAdjustments || specGapAdjustments || [];
+            // Exclude any gaps that were physically healed by a verified lossless VOD bridge
+            const healedPostGapSeqs = new Set(readyGameGapPatches.map((p) => p.postGapSeq));
+            const effectiveGapAdjustments =
+              healedPostGapSeqs.size > 0
+                ? rawGapAdjustments.filter((ga) => !healedPostGapSeqs.has(ga.atChunk))
+                : rawGapAdjustments;
 
-            if (i > 0 && broadcastStartMs && game.startTimeMs && game.startTimeMs >= broadcastStartMs) {
-              const gameSwitchOffsetSec = (game.startTimeMs - broadcastStartMs) / 1000;
-              const deltaSec = getSignedElapsedDurationBetweenChunks(folderPath, game.startChunk, firstChunkInVideo, avgChunkDur);
-              // If firstChunkInVideo is before startChunk (leading buffer), deltaSec is negative and subtracts exact recorded buffer duration
-              videoStartOffset = Math.max(0, gameSwitchOffsetSec + deltaSec);
-              addLog(`[Chat Split] Anchored ${game.gameName} start offset to real stream timeline: ${videoStartOffset.toFixed(1)}s (Switch: ${gameSwitchOffsetSec.toFixed(1)}s, DeltaSec: ${deltaSec.toFixed(2)}s, AvgChunk: ${avgChunkDur.toFixed(3)}s)`);
-            } else if (i === 0) {
-              addLog(`[Chat Split] Anchored initial game ${game.gameName} start offset to broadcast timeline: ${videoStartOffset.toFixed(1)}s (joinOffset: ${baseOffsetSec}s, firstChunk: ${firstChunkInVideo}, baseSeq: ${baseSeq}, avgChunk: ${avgChunkDur.toFixed(3)}s)`);
-            } else if (game.startTimeOffset !== undefined && game.startTimeOffset > 0) {
-              const deltaSec = getSignedElapsedDurationBetweenChunks(folderPath, game.startChunk, firstChunkInVideo, avgChunkDur);
-              videoStartOffset = Math.max(0, game.startTimeOffset + deltaSec);
+            let videoStartOffset: number;
+            let includePreStreamSeed = i === 0 || firstPrepend?.sourceGameIndex === 0;
+            if (hasLateJoinBridge && lateJoinBridge && !firstPrepend) {
+              videoStartOffset = lateJoinBridge.sourceStartOffsetSec;
+              includePreStreamSeed = lateJoinBridge.coversBroadcastStart;
+              addLog(`[Chat Split] Anchored seamless late-join ${game.gameName} start offset to VOD bridge head: ${videoStartOffset.toFixed(2)}s (bridge: ${lateJoinBridge.bridgeDurationSec.toFixed(1)}s, total video: ${actualVideoDurationSec.toFixed(1)}s)`);
+            } else {
+              const resolvedStart = resolveChunkBroadcastOffsetSec({
+                folderPath,
+                baseSeq,
+                targetSeq: firstChunkInVideo,
+                baseOffsetSec,
+                broadcastStartMs,
+                fallbackAvgDur: avgChunkDur,
+                gapAdjustments: effectiveGapAdjustments,
+              });
+              videoStartOffset = resolvedStart.offsetSec;
+              const gapNote = resolvedStart.priorGapSec > 0 ? `, priorGap: -${resolvedStart.priorGapSec.toFixed(1)}s` : "";
+              const healedNote = readyGameGapPatches.length > 0 ? `, ${readyGameGapPatches.length} gap(s) losslessly healed` : "";
+              addLog(`[Chat Split] Anchored ${i === 0 || firstPrepend?.sourceGameIndex === 0 ? 'initial game ' : ''}${game.gameName} start offset via ${resolvedStart.source}: ${videoStartOffset.toFixed(2)}s (joinOffset: ${baseOffsetSec}s, firstChunk: ${firstChunkInVideo}, baseSeq: ${baseSeq}, avgChunk: ${avgChunkDur.toFixed(3)}s${gapNote}${healedNote})`);
             }
 
             const videoEndOffset = videoStartOffset + actualVideoDurationSec;
-            const gapAdjustments = session?.gapAdjustments || specGapAdjustments || [];
             const outChatPath = path.join(folderPath, `${i + 1}_${cleanName}_${dateStr}.json`);
 
+            const isLiveHevcGame =
+              isSessionHevcOrFmp4FromManifest(folderPath, false) ?? Boolean(session?.isFmp4);
             const sliceResult = await compileChatSlice({
               sourceChatFilePath: chatFilePath,
               outputFilePath: outChatPath,
@@ -1528,24 +2286,40 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
               endOffsetSec: videoEndOffset,
               durationSec: actualVideoDurationSec,
               gameName: game.gameName,
-              gapAdjustments,
+              gapAdjustments: effectiveGapAdjustments,
               baseOffsetSec,
               baseSeq,
               avgChunkDur,
-              includePreStreamSeed: i === 0,
+              includePreStreamSeed,
+              seedPriorSliceMessages: state.config.preStreamChatEnabled ?? true,
               maxPreStreamMessages: state.config.preStreamChatMaxMessages ?? 45,
+              chunkSeqs: hasLateJoinBridge ? undefined : fullChunkSeqs,
+              trailingSyncPadSec: getNegativeSyncTailPadSec(isLiveHevcGame),
             });
 
             if (!sliceResult) {
               throw new Error("Unable to compile valid chat slice from session dataset");
             }
 
-            generatedChatFiles.push(path.basename(outChatPath));
-            addLog(`[Chat Split] Sliced chat for ${game.gameName} -> ${outChatPath} (${sliceResult.commentCount} messages, ${sliceResult.eventCount} events)`);
+            mergedChatBasename = path.basename(outChatPath);
+            game.exportedChatName = mergedChatBasename;
+            generatedChatFiles.push(mergedChatBasename);
+            const seedNote = sliceResult.priorSeedCount ? `, ${sliceResult.priorSeedCount} Frame-0 prior msgs` : "";
+            const driftNote = sliceResult.clockDrift?.applied
+              ? `, clock drift compensated via ${sliceResult.clockDrift.mode}: ${sliceResult.clockDrift.totalDriftSec > 0 ? "-" : "+"}${Math.abs(sliceResult.clockDrift.totalDriftSec).toFixed(2)}s (${sliceResult.clockDrift.ppm.toFixed(0)} PPM)`
+              : "";
+            addLog(`[Chat Split] Sliced chat for ${game.gameName} -> ${outChatPath} (${sliceResult.commentCount} messages${seedNote}, ${sliceResult.eventCount} events${driftNote})`);
           } catch (err: any) {
             anyGameChatSliceFailed = true;
             addLog(`[Chat Split] Error processing game chat ${cleanName}: ${err.message}`);
           }
+        }
+
+        // After merged MP4 (and chat if enabled) are verified on disk, clean up superseded dead-segment artifacts
+        if (usePrependMerge && !stitchError && gameDuration > 0) {
+          const keepSet = new Set<string>([finalMp4Name.toLowerCase()]);
+          if (mergedChatBasename) keepSet.add(mergedChatBasename.toLowerCase());
+          await cleanupSupersededSegmentArtifacts(resolvedPrepends, keepSet);
         }
       }
     }
@@ -1581,24 +2355,72 @@ async function executeCompilationJob(spec: CompilationJobSpec): Promise<string[]
     }
 
     if (successfullyStitchedMp4s.length === 0 && games.length > 0 && generatedChatFiles.length > 0) {
-      updateTask(taskId, "Video Stitching Issue", `Video stitching encountered an issue, but ${generatedChatFiles.length} chat segment(s) were generated.`, "error", true, [
-        { label: "Retry", value: "retry_stitch" },
-        { label: "Dismiss", value: "dismiss" }
-      ]);
+      const issueMsg = `Video stitching encountered an issue, but ${generatedChatFiles.length} chat segment(s) were generated.`;
+      if (hasPipeline()) {
+        const parent = state.activeTasks[taskId];
+        for (const s of parent?.pipelineStages || []) {
+          if (s.key !== "remux" && s.status === "pending") {
+            updatePipelineStage(taskId, s.key, { status: "skipped", detail: "Skipped", percent: null });
+          }
+        }
+        updatePipelineStage(
+          taskId,
+          "remux",
+          { status: "error", detail: issueMsg, percent: null },
+          {
+            status: "error",
+            actionRequired: true,
+            actions: [
+              { label: "Retry", value: "retry_stitch" },
+              { label: "Open Folder", value: "open_folder" },
+            ],
+          }
+        );
+      } else {
+        updateTask(taskId, "Video Stitching Issue", issueMsg, "error", true, [
+          { label: "Retry", value: "retry_stitch" },
+          { label: "Dismiss", value: "dismiss" }
+        ]);
+      }
       if (state.activeTasks[taskId]) {
         state.activeTasks[taskId].retrySpec = spec;
       }
-    } else if (!preserveTaskOnSuccess) {
-      removeTask(taskId);
+    } else {
+      markRemuxComplete(captureMode);
+      if (!preserveTaskOnSuccess) {
+        removeTask(taskId);
+      }
     }
     return generatedChatFiles;
   } catch (err: any) {
     addLog(`[Video] Error during video stitching: ${err.message}`);
     const taskName = state.activeTasks[taskId]?.name || "Stitching Video";
-    updateTask(taskId, taskName, `Notice: ${err.message}`, "error", true, [
-      { label: "Retry", value: "retry_stitch" },
-      { label: "Dismiss", value: "dismiss" }
-    ]);
+    if (hasPipeline()) {
+      const parent = state.activeTasks[taskId];
+      for (const s of parent?.pipelineStages || []) {
+        if (s.key !== "remux" && s.status === "pending") {
+          updatePipelineStage(taskId, s.key, { status: "skipped", detail: "Skipped", percent: null });
+        }
+      }
+      updatePipelineStage(
+        taskId,
+        "remux",
+        { status: "error", detail: err.message || "Remux failed", percent: null },
+        {
+          status: "error",
+          actionRequired: true,
+          actions: [
+            { label: "Retry", value: "retry_stitch" },
+            { label: "Open Folder", value: "open_folder" },
+          ],
+        }
+      );
+    } else {
+      updateTask(taskId, taskName, `Notice: ${err.message}`, "error", true, [
+        { label: "Retry", value: "retry_stitch" },
+        { label: "Dismiss", value: "dismiss" }
+      ]);
+    }
     if (state.activeTasks[taskId]) {
       state.activeTasks[taskId].folderPath = folderPath;
       state.activeTasks[taskId].retrySpec = spec;

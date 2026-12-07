@@ -167,6 +167,7 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
   const [rangeEndInput, setRangeEndInput] = useState<string>("00:30:00");
   const [captureMode, setCaptureMode] = useState<CaptureMode>("both");
   const [autoRenderChat, setAutoRenderChat] = useState<boolean>(false);
+  const [autoComposite, setAutoComposite] = useState<boolean>(false);
   const [submittingVodId, setSubmittingVodId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -261,6 +262,10 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
         config?.channelCaptureModes?.[chClean] || "both";
       const preferredAutoRender =
         config?.channelAutoRender?.[chClean] ?? config?.autoRenderChat ?? false;
+      const preferredAutoComposite =
+        preferredCapture === "both" &&
+        Boolean(preferredAutoRender) &&
+        Boolean(config?.channelAutoComposite?.[chClean] ?? config?.compositor?.autoComposite ?? false);
 
       setScope("full");
       setSelectedChapterIds(vod.chapters.map((c) => c.id));
@@ -269,6 +274,7 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
       setRangeEndInput(formatHms(Math.min(vod.lengthSeconds, 1800) || vod.lengthSeconds));
       setCaptureMode(preferredCapture);
       setAutoRenderChat(Boolean(preferredAutoRender));
+      setAutoComposite(preferredAutoComposite);
     },
     [config]
   );
@@ -420,6 +426,7 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
         scope,
         captureMode,
         autoRenderChat: captureMode !== "video_only" && autoRenderChat,
+        autoComposite: captureMode === "both" && autoRenderChat && autoComposite,
         applyChapterBuffer: scope === "chapters" ? applyChapterBuffer : false,
         slices: slicesPayload,
         renderWidth: primaryProfile.width,
@@ -453,7 +460,8 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
       (t) =>
         t.id.startsWith("vod_browser_") ||
         (t.id.startsWith("stitch_vod_") && Boolean(t.folderPath?.match(/_v\d+$/i))) ||
-        (t.id.startsWith("render_") && Boolean(t.folderPath?.match(/_v\d+$/i)))
+        (t.id.startsWith("render_") && Boolean(t.folderPath?.match(/_v\d+$/i))) ||
+        (t.id.startsWith("composite_") && Boolean(t.folderPath?.match(/_v\d+$/i)))
     );
   }, [status?.activeTasks]);
 
@@ -634,7 +642,8 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
                       {task.actions.map((act) => {
                         const isCancelRender =
                           act.value === "cancel_render" ||
-                          (act.value === "cancel" && task.id.startsWith("render_"));
+                          (act.value === "cancel" &&
+                            (task.id.startsWith("render_") || Boolean(task.activeRenderTaskId)));
                         return (
                           <button
                             key={act.value}
@@ -1103,8 +1112,8 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
                           <div className="inline-flex items-center gap-1 p-1 bg-[#161618] rounded-lg border border-white/5">
                             {(
                               [
-                                { id: "both", label: "Video + Chat" },
                                 { id: "video_only", label: "Video Only" },
+                                { id: "both", label: "Video + Chat" },
                                 { id: "chat_only", label: "Chat Only" },
                               ] as { id: CaptureMode; label: string }[]
                             ).map((m) => (
@@ -1126,17 +1135,39 @@ export const VodBrowserView: React.FC<VodBrowserViewProps> = ({
 
                         {captureMode !== "video_only" && (
                           <div className="pt-1 space-y-2">
-                            <label className="inline-flex items-center gap-2.5 text-xs text-gray-200 cursor-pointer">
+                            <label className="flex items-center gap-2.5 text-xs text-gray-200 cursor-pointer">
                               <input
                                 type="checkbox"
                                 checked={autoRenderChat}
-                                onChange={(e) => setAutoRenderChat(e.target.checked)}
+                                onChange={(e) => {
+                                  const nextRender = e.target.checked;
+                                  setAutoRenderChat(nextRender);
+                                  if (!nextRender) setAutoComposite(false);
+                                }}
                                 className="rounded border-white/20 bg-[#161618] text-purple-600 focus:ring-purple-500"
                               />
                               <span className="font-semibold">
                                 Auto-Render Chat Video after Download
                               </span>
                             </label>
+
+                            {captureMode === "both" && (
+                              <label className="flex items-center gap-2.5 text-xs text-gray-200 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={autoRenderChat && autoComposite}
+                                  onChange={(e) => {
+                                    const nextComp = e.target.checked;
+                                    setAutoComposite(nextComp);
+                                    if (nextComp) setAutoRenderChat(true);
+                                  }}
+                                  className="rounded border-white/20 bg-[#161618] text-purple-600 focus:ring-purple-500"
+                                />
+                                <span className="font-semibold">
+                                  Auto-Composite Video + Chat after Chat Render
+                                </span>
+                              </label>
+                            )}
 
                             <div className="flex items-center gap-2 text-xs text-gray-400">
                               <span>

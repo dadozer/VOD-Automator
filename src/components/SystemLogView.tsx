@@ -2,13 +2,18 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
   ArrowDown,
+  Bug,
   Check,
   Copy,
   Download,
+  ListFilter,
   Search,
+  ShieldAlert,
+  Terminal,
   WrapText,
   X,
 } from "lucide-react";
+import type { LogVerbosity } from "../types";
 
 type LogDomain = "all" | "stream" | "video" | "chat" | "render" | "system";
 type SeverityFilter = "all" | "warn" | "error";
@@ -22,16 +27,20 @@ interface ParsedLogEntry {
   message: string;
   domain: Exclude<LogDomain, "all">;
   severity: LogSeverity;
+  tier: LogVerbosity;
   isOverlayTag: boolean;
 }
 
 interface SystemLogViewProps {
   logs: string[];
+  logVerbosity: LogVerbosity;
+  onChangeLogVerbosity: (verbosity: LogVerbosity) => void;
 }
 
 function classifyDomain(tagLower: string, messageLower: string): Exclude<LogDomain, "all"> {
   if (
     tagLower.startsWith("render") ||
+    tagLower.startsWith("compositor") ||
     tagLower === "auto-render" ||
     tagLower === "manual render" ||
     tagLower === "game profile" ||
@@ -55,6 +64,8 @@ function classifyDomain(tagLower: string, messageLower: string): Exclude<LogDoma
   if (
     tagLower.startsWith("video") ||
     tagLower.startsWith("stitch") ||
+    tagLower === "ffmpeg cmd" ||
+    tagLower === "ffmpeg probe" ||
     tagLower === "backfill" ||
     tagLower === "game slicing" ||
     tagLower.startsWith("manual splice") ||
@@ -87,6 +98,11 @@ function classifyDomain(tagLower: string, messageLower: string): Exclude<LogDoma
 }
 
 function classifySeverity(tagLower: string, messageLower: string): LogSeverity {
+  // Never misclassify raw CLI command dumps (e.g. "-loglevel warning") as warnings or errors
+  if (tagLower === "ffmpeg cmd" || tagLower === "render cli command") {
+    return "info";
+  }
+
   const hasZeroErrorsFalsePositive =
     /\b0\s+(error|errors|failed|failures)\b/.test(messageLower);
 
@@ -113,6 +129,8 @@ function classifySeverity(tagLower: string, messageLower: string): LogSeverity {
     tagLower === "outage protection" ||
     tagLower === "storage safety" ||
     tagLower === "video fallback" ||
+    tagLower === "system wake" ||
+    tagLower === "resumption gap" ||
     messageLower.includes("warning") ||
     messageLower.includes("notice") ||
     messageLower.includes("retrying") ||
@@ -132,11 +150,18 @@ function classifySeverity(tagLower: string, messageLower: string): LogSeverity {
     messageLower.includes("migrated & verified") ||
     messageLower.includes("bridged session 0") ||
     messageLower.includes("stitching complete") ||
+    messageLower.includes("stitching successful") ||
     messageLower.includes("compiled successfully") ||
     messageLower.includes("render complete") ||
+    messageLower.includes("renders complete") ||
+    messageLower.includes("composite complete") ||
     messageLower.includes("finished rendering") ||
+    (tagLower === "compositor" && messageLower.startsWith("finished ")) ||
     messageLower.includes("download complete") ||
+    messageLower.includes("completed all ") ||
     messageLower.includes("backfill complete") ||
+    messageLower.includes("backfill] complete") ||
+    messageLower.includes("successfully stitched standalone vod") ||
     messageLower.includes("spliced game segment successfully") ||
     messageLower.includes("prediction resolved") ||
     messageLower.includes("poll completed")
@@ -145,6 +170,124 @@ function classifySeverity(tagLower: string, messageLower: string): LogSeverity {
   }
 
   return "info";
+}
+
+const VERBOSITY_RANK: Record<LogVerbosity, number> = {
+  minimal: 0,
+  standard: 1,
+  verbose: 2,
+  debug: 3,
+};
+
+function classifyVerbosityTier(
+  tagLower: string,
+  messageLower: string,
+  severity: LogSeverity
+): LogVerbosity {
+  // 1. Debug-only diagnostic output (FFmpeg probes, ChatRenderCLI [INFO]/[VERBOSE]/[FFMPEG], Compositor info stderr)
+  if (
+    tagLower === "ffmpeg probe" ||
+    tagLower === "render debug" ||
+    tagLower === "compositor debug" ||
+    (tagLower === "render" &&
+      (messageLower.startsWith("[verbose]") ||
+        messageLower.startsWith("[ffmpeg]") ||
+        messageLower.startsWith("[debug]") ||
+        messageLower.startsWith("[info]"))) ||
+    (tagLower === "power guard" &&
+      (messageLower.includes("helper warning") ||
+        messageLower.includes("unable to start") ||
+        messageLower.includes("failed to acquire")))
+  ) {
+    return "debug";
+  }
+
+  // 2. Always surface warnings & errors in Minimal (connection lost/rejected, auth failures, stitch/render errors, etc.)
+  if (severity === "error" || severity === "warn") {
+    return "minimal";
+  }
+
+  // 3. Verbose tier: Raw CLI commands, overlay/PubSub/Hermes chatter, Power Guard lock logs, & low-level plumbing
+  if (
+    tagLower === "ffmpeg cmd" ||
+    tagLower === "render cli command" ||
+    tagLower === "compositor ffmpeg output" ||
+    tagLower === "video pre-flight" ||
+    tagLower === "render sanitizer" ||
+    tagLower === "render drift" ||
+    tagLower === "chat repair" ||
+    tagLower === "chat recovery" ||
+    tagLower === "chat seal" ||
+    tagLower === "pre-stream chat" ||
+    tagLower === "emotes" ||
+    tagLower === "hermes" ||
+    tagLower === "pubsub" ||
+    tagLower === "power guard" ||
+    tagLower === "explorer" ||
+    tagLower === "task hygiene" ||
+    tagLower === "lock" ||
+    (tagLower === "video" &&
+      (messageLower.startsWith("purging ") ||
+        messageLower.startsWith("cleaning up ") ||
+        messageLower.startsWith("cleaned up ") ||
+        messageLower.startsWith("successfully cleaned up ") ||
+        messageLower.startsWith("waiting for "))) ||
+    (tagLower === "chat split" && messageLower.startsWith("anchored ")) ||
+    (tagLower === "render" &&
+      (messageLower.startsWith("smart dispersion:") ||
+        messageLower.startsWith("bound chat render ending") ||
+        messageLower.startsWith("detected stream format")))
+  ) {
+    return "verbose";
+  }
+
+  // 4. Minimal tier: Key lifecycle milestones & job completions
+  if (
+    severity === "success" ||
+    tagLower === "game change" ||
+    tagLower === "game slicing" ||
+    tagLower.startsWith("manual splice") ||
+    tagLower === "time splice" ||
+    tagLower === "stream change" ||
+    tagLower === "system wake" ||
+    tagLower === "resumption gap" ||
+    tagLower === "chat gap fill" ||
+    tagLower.startsWith("recovery") ||
+    messageLower.includes("stream is live") ||
+    messageLower.includes("is live!") ||
+    messageLower.includes("went live") ||
+    messageLower.includes("stream offline") ||
+    messageLower.includes("went offline") ||
+    messageLower.includes("concluding broadcast") ||
+    messageLower.includes("broadcast ended") ||
+    messageLower.includes("stream ended") ||
+    messageLower.includes("stopping active download") ||
+    messageLower.includes("stopped recording") ||
+    messageLower.includes("session finalized") ||
+    messageLower.includes("session resumed successfully") ||
+    messageLower.includes("chat render complete") ||
+    messageLower.includes("chat renders complete") ||
+    messageLower.includes("chat render cancelled") ||
+    (tagLower === "compositor" &&
+      (messageLower.startsWith("finished ") || messageLower.includes("cancelled"))) ||
+    messageLower.includes("vod download complete") ||
+    messageLower.includes("monitoring started") ||
+    messageLower.includes("monitoring stopped") ||
+    messageLower.includes("started monitoring") ||
+    messageLower.includes("stopped monitoring") ||
+    messageLower.includes("auto-starting monitoring") ||
+    messageLower.includes("log verbosity set to") ||
+    messageLower.includes("disconnected") ||
+    messageLower.includes("connection lost") ||
+    messageLower.includes("connection closed") ||
+    messageLower.includes("rejected") ||
+    messageLower.includes("unauthorized")
+  ) {
+    return "minimal";
+  }
+
+  // 5. Standard tier: Clean operational activity & progress (job starts, queues, chat/video slice summaries, config updates)
+  return "standard";
 }
 
 function parseLogLine(raw: string): ParsedLogEntry {
@@ -172,6 +315,7 @@ function parseLogLine(raw: string): ParsedLogEntry {
   const messageLower = message.toLowerCase();
   const domain = classifyDomain(tagLower, messageLower);
   const severity = classifySeverity(tagLower, messageLower);
+  const tier = classifyVerbosityTier(tagLower, messageLower, severity);
   const isOverlayTag = tagLower === "hermes" || tagLower === "pubsub";
 
   return {
@@ -182,6 +326,7 @@ function parseLogLine(raw: string): ParsedLogEntry {
     message,
     domain,
     severity,
+    tier,
     isOverlayTag,
   };
 }
@@ -237,11 +382,21 @@ function getRowColorClass(entry: ParsedLogEntry): string {
     case "success":
       return "bg-emerald-500/[0.04] hover:bg-emerald-500/[0.08] text-emerald-200";
     default:
+      if (entry.tier === "debug") {
+        return "hover:bg-white/[0.035] text-gray-400";
+      }
+      if (entry.tier === "verbose") {
+        return "hover:bg-white/[0.035] text-gray-300";
+      }
       return "hover:bg-white/[0.035] text-gray-200";
   }
 }
 
-export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
+export const SystemLogView: React.FC<SystemLogViewProps> = ({
+  logs,
+  logVerbosity,
+  onChangeLogVerbosity,
+}) => {
   const [logSearchQuery, setLogSearchQuery] = useState<string>("");
   const [logDomain, setLogDomain] = useState<LogDomain>("all");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
@@ -252,9 +407,14 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
 
   const parsedLogs = useMemo(() => logs.map(parseLogLine), [logs]);
 
+  const verbosityLogs = useMemo(() => {
+    const maxRank = VERBOSITY_RANK[logVerbosity] ?? 0;
+    return parsedLogs.filter((entry) => (VERBOSITY_RANK[entry.tier] ?? 1) <= maxRank);
+  }, [parsedLogs, logVerbosity]);
+
   const counts = useMemo(() => {
     const byDomain: Record<LogDomain, number> = {
-      all: parsedLogs.length,
+      all: verbosityLogs.length,
       stream: 0,
       video: 0,
       chat: 0,
@@ -264,7 +424,7 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
     let errorCount = 0;
     let warnOrErrorCount = 0;
 
-    for (const entry of parsedLogs) {
+    for (const entry of verbosityLogs) {
       byDomain[entry.domain]++;
       if (entry.severity === "error") {
         errorCount++;
@@ -275,11 +435,11 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
     }
 
     return { byDomain, errorCount, warnOrErrorCount };
-  }, [parsedLogs]);
+  }, [verbosityLogs]);
 
   const filteredLogs = useMemo(() => {
     const q = logSearchQuery.trim().toLowerCase();
-    return parsedLogs.filter((entry) => {
+    return verbosityLogs.filter((entry) => {
       if (logDomain !== "all" && entry.domain !== logDomain) {
         return false;
       }
@@ -298,7 +458,7 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
       }
       return true;
     });
-  }, [parsedLogs, logDomain, severityFilter, logSearchQuery]);
+  }, [verbosityLogs, logDomain, severityFilter, logSearchQuery]);
 
   useEffect(() => {
     if (autoScrollLogs && logContainerRef.current) {
@@ -412,6 +572,90 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
         </div>
       </div>
 
+      {/* Logging Verbosity Control Bar */}
+      <div className="bg-[#111113] border border-white/10 rounded-xl px-3.5 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs font-semibold text-gray-300 uppercase tracking-wider whitespace-nowrap">
+            Log Verbosity
+          </span>
+          <div className="inline-flex items-center gap-1 p-1 bg-[#18181b] rounded-lg border border-white/5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onChangeLogVerbosity("minimal")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                logVerbosity === "minimal"
+                  ? "bg-purple-600 text-white shadow-sm"
+                  : "text-gray-400 hover:text-white"
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>Minimal</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeLogVerbosity("standard")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                logVerbosity === "standard"
+                  ? "bg-sky-600 text-white shadow-sm"
+                  : "text-gray-400 hover:text-white"
+              }`}
+            >
+              <ListFilter className="w-3.5 h-3.5" />
+              <span>Standard</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeLogVerbosity("verbose")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                logVerbosity === "verbose"
+                  ? "bg-indigo-600 text-white shadow-sm"
+                  : "text-gray-400 hover:text-white"
+              }`}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>Verbose</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeLogVerbosity("debug")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                logVerbosity === "debug"
+                  ? "bg-amber-600 text-white shadow-sm"
+                  : "text-gray-400 hover:text-white"
+              }`}
+            >
+              <Bug className="w-3.5 h-3.5" />
+              <span>Debug</span>
+            </button>
+          </div>
+        </div>
+        <p className="text-xs text-gray-400">
+          {logVerbosity === "minimal" && (
+            <>
+              <span className="text-gray-200 font-medium">Screen:</span> Key milestones, job completions, warnings &amp; errors ·{" "}
+              <span className="text-gray-200 font-medium">system.log:</span> Verbose
+            </>
+          )}
+          {logVerbosity === "standard" && (
+            <>
+              <span className="text-gray-200 font-medium">Screen:</span> Operational activity &amp; progress (job starts, queues, slice summaries) without CLI dumps ·{" "}
+              <span className="text-gray-200 font-medium">system.log:</span> Verbose
+            </>
+          )}
+          {logVerbosity === "verbose" && (
+            <>
+              <span className="text-gray-200 font-medium">Screen &amp; system.log:</span> Includes raw FFmpeg/CLI commands, PubSub/Hermes overlays, Power Guard &amp; pipeline internals
+            </>
+          )}
+          {logVerbosity === "debug" && (
+            <>
+              <span className="text-amber-300 font-medium">Screen &amp; system.log:</span> Full troubleshooting verbosity (enables{" "}
+              <span className="font-mono text-amber-200">Verbose,Ffmpeg</span> on ChatRenderer + FFmpeg probe/info traces)
+            </>
+          )}
+        </p>
+      </div>
+
       {/* Filter & Search Toolbar */}
       <div className="bg-[#111113] border border-white/10 rounded-xl p-3.5 space-y-3">
         {/* Top Row: Search + Severity Filter */}
@@ -509,7 +753,8 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
 
           <div className="flex items-center gap-3 text-xs text-gray-400 font-mono tabular-nums">
             <span>
-              Showing {filteredLogs.length} / {logs.length}
+              Showing {filteredLogs.length} / {verbosityLogs.length}
+              {verbosityLogs.length < logs.length ? ` (${logs.length} buffered)` : ""}
             </span>
             {hasActiveFilters && (
               <button
@@ -549,6 +794,10 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
               <p>
                 {logs.length === 0
                   ? "No logs recorded yet."
+                  : verbosityLogs.length === 0 && logVerbosity === "minimal"
+                  ? "No key milestones or errors yet. Switch to Standard for operational activity, or Verbose for CLI commands and overlays."
+                  : verbosityLogs.length === 0 && logVerbosity === "standard"
+                  ? "No operational activity logged yet. Switch to Verbose to inspect CLI commands, overlays, and pipeline internals."
                   : "No log entries match your active filters."}
               </p>
               {hasActiveFilters && (
@@ -574,6 +823,8 @@ export const SystemLogView: React.FC<SystemLogViewProps> = ({ logs }) => {
                   ? "ERR"
                   : entry.severity === "warn"
                   ? "WARN"
+                  : entry.tier === "debug"
+                  ? "DBG"
                   : null;
 
               return (

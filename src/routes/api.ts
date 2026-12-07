@@ -2,15 +2,34 @@ import express from "express";
 import fs from "fs";
 import path from "path";
 import checkDiskSpace from "check-disk-space";
-import { state, addLog, updateTask, removeTask, scheduleStateSave, flushStateSync, LOG_FILE, LOG_ROTATED_FILE, cleanChannelName, PROJECT_ROOT, saveConfigAtomic, getResolvedSavePath, normalizeConfigSavePath, getChatRenderDimensionsForChatFile, getChatRenderDimensionsForGame } from "../services/state";
+import { state, addLog, updateTask, removeTask, scheduleStateSave, flushStateSync, LOG_FILE, LOG_ROTATED_FILE, cleanChannelName, normalizeGameSlug, PROJECT_ROOT, saveConfigAtomic, getResolvedSavePath, getResolvedExportPath, normalizeConfigSavePath, normalizeLogVerbosity, sanitizeCompositorConfig, sanitizeCompositorLayout, getChatRenderDimensionsForChatFile, getChatRenderDimensionsForGame } from "../services/state";
 import { openFolderInOs } from "../services/osExplorer";
 import { stopActiveDownload, startMonitoring, stopMonitoringTimer, backfillVod, triggerFinalizeFlow, manualSpliceGame, overrideGameSwitchBuffer, formatTimestamp, executeResumeStitchGap, executeResumeVodBackfill, refreshMediaPlaylist } from "../services/download";
 import { enqueueCompilationJob, abortAllFfmpegProcesses } from "../services/video";
-import { downloadVodChat, startChatRenderMultiple, startManualChatRender, resolveLiveChatBackfill, abortAllChatProcesses, abortChatProcess, refreshLiveChatAuth } from "../services/chat";
+import { downloadVodChat, startChatRenderMultiple, startManualChatRender, resolveLiveChatBackfill, abortAllChatProcesses, abortChatProcess, refreshLiveChatAuth, pauseChatRenderTask, resumeChatRenderTask } from "../services/chat";
 import { hasChatSource } from "../services/chatCompiler";
+import { probeCompositorEncoders, probeMediaInfo } from "../services/ffmpeg";
+import {
+  scanCompositorFolders,
+  generateCompositePreviewFrame,
+  enqueueCompositeJob,
+  abortCompositeJob,
+  abortAllCompositeJobs,
+  toggleCompositeAutoDelete,
+  validateMediaFilePath,
+  pauseCompositeTask,
+  resumeCompositeTask,
+} from "../services/compositor";
+import {
+  notifyHeavyJobIdle,
+  isProcessingQueuePaused,
+  getQueuedHeavyJobsCount,
+  setProcessingQueuePaused,
+} from "../services/heavyJobCoordinator";
 import {
   registerSessionsPayloadBuilder,
   subscribeSseClient,
+  emitConfigDelta,
   emitSessionsDelta,
   emitTasksDelta,
   emitLogsCleared,
@@ -22,9 +41,25 @@ import {
   startVodBrowserDownload,
   cancelVodBrowserTask,
 } from "../services/vodBrowser";
+import {
+  abortAllChatPreviewProcesses,
+  cancelChatPreview,
+  generateChatPreview,
+  getPreviewArtifactById,
+  inspectSingleChatArchive,
+  probeChatRenderCapabilities,
+  scanChatRenderArchives,
+  validateExistingFilePath,
+} from "../services/chatPreview";
+import { clampEvenDimension } from "../services/chatRenderArgs";
 import type {
   CaptureMode,
+  ChatPreviewRequest,
+  ChatRenderStudioBatchRequest,
   CompilationJobSpec,
+  CompositorGameProfile,
+  CompositorJobRequest,
+  CompositorPreviewRequest,
   GameResolutionProfile,
   SessionsDeltaPayload,
   Status,
@@ -58,6 +93,36 @@ export function setupRoutes(app: express.Application) {
     }
   });
 
+  app.post("/api/log-verbosity", async (req, res) => {
+    const rawVerbosity = req.body?.verbosity ?? req.body?.logVerbosity;
+    if (
+      rawVerbosity !== "minimal" &&
+      rawVerbosity !== "standard" &&
+      rawVerbosity !== "verbose" &&
+      rawVerbosity !== "debug"
+    ) {
+      return res
+        .status(400)
+        .json({ error: "Invalid log verbosity. Expected 'minimal', 'standard', 'verbose', or 'debug'." });
+    }
+    const prev = normalizeLogVerbosity(state.config.logVerbosity);
+    state.config.logVerbosity = rawVerbosity;
+    await saveConfigAtomic(state.config);
+    emitConfigDelta(state.config);
+    if (prev !== rawVerbosity) {
+      const label =
+        rawVerbosity === "minimal"
+          ? "Minimal (Screen: Key Milestones & Errors | File: Verbose)"
+          : rawVerbosity === "standard"
+          ? "Standard (Screen: Operational Activity & Progress | File: Verbose)"
+          : rawVerbosity === "verbose"
+          ? "Verbose (Screen & File: CLI Commands, Overlays & Internals)"
+          : "Debug (Screen & File: Full Verbose / FFmpeg Diagnostics)";
+      addLog(`[System] Log verbosity set to ${label}.`);
+    }
+    res.json({ logVerbosity: rawVerbosity });
+  });
+
   app.post("/api/config", async (req, res) => {
     const prevOAuthToken = state.config?.browserOAuthToken || "";
     const prevClientId = state.config?.browserClientId || "";
@@ -68,8 +133,19 @@ export function setupRoutes(app: express.Application) {
         ...req.body.chatRender,
       };
     }
+    if (req.body?.compositor && state.config?.compositor) {
+      req.body.compositor = {
+        ...state.config.compositor,
+        ...req.body.compositor,
+        defaultLayout: {
+          ...state.config.compositor.defaultLayout,
+          ...(req.body.compositor.defaultLayout || {}),
+        },
+      };
+    }
     state.config = { ...state.config, ...req.body };
     state.config.savePath = normalizeConfigSavePath(state.config.savePath);
+    state.config.compositor = sanitizeCompositorConfig(state.config.compositor);
 
     // Ensure numeric top-level config fields are coerced cleanly to numbers
     const toNum = (val: any, fallback: number, min?: number, max?: number) => {
@@ -96,6 +172,7 @@ export function setupRoutes(app: express.Application) {
     state.config.preStreamChatLookbackMins = Math.round(
       toNum(state.config.preStreamChatLookbackMins, 60, 5, 10080)
     );
+    state.config.logVerbosity = normalizeLogVerbosity(state.config.logVerbosity);
 
     if (state.config.chatRender) {
       const cr = state.config.chatRender as any;
@@ -218,6 +295,7 @@ export function setupRoutes(app: express.Application) {
     } catch (err) {
       console.error("Failed to save config.json", err);
     }
+    notifyHeavyJobIdle();
     emitSessionsDelta(true);
     res.json(state.config);
   });
@@ -266,6 +344,8 @@ export function setupRoutes(app: express.Application) {
       monitoredChannels: state.monitoredChannels || [],
       isLive: Object.keys(state.activeDownloadSessions).length > 0,
       lastCheckTime: state.lastCheckTime,
+      processingQueuePaused: isProcessingQueuePaused(),
+      queuedHeavyJobsCount: getQueuedHeavyJobsCount(),
       systemHealth: {
         diskFree: cachedDiskSpace.free,
         diskTotal: cachedDiskSpace.size,
@@ -322,6 +402,7 @@ export function setupRoutes(app: express.Application) {
           viewersCount: session.viewersCount,
           previewImageUrl: session.previewImageUrl,
           autoRenderChat: session.autoRenderChat,
+          autoComposite: Boolean(session.autoComposite),
           captureMode: session.captureMode || state.config.channelCaptureModes?.[cleanChannelName(session.channel)] || 'both',
           highestSeq: session.highestSeq,
           commentsWritten: session.commentsWritten || 0,
@@ -329,6 +410,7 @@ export function setupRoutes(app: express.Application) {
           ircConnected: Boolean(session.ircConnected) || Boolean(session.chatWs && session.chatWs.readyState === 1),
           hermesConnected: Boolean(session.hermesConnected) || Boolean(session.hermesWs && session.hermesWs.readyState === 1),
           games: session.games || [],
+          gapPatches: session.gapPatches || [],
           pendingGameSwitch
         };
       })
@@ -408,17 +490,29 @@ export function setupRoutes(app: express.Application) {
     const { channel } = req.params;
     const { enabled } = req.body;
     const cleaned = cleanChannelName(channel);
+    const nextEnabled = Boolean(enabled);
     
     // Save to channelAutoRender config map
     if (!state.config.channelAutoRender) {
       state.config.channelAutoRender = {};
     }
-    state.config.channelAutoRender[cleaned] = Boolean(enabled);
+    state.config.channelAutoRender[cleaned] = nextEnabled;
+
+    // Turning off auto-render must also turn off auto-composite (auto-composite requires rendered chat)
+    if (!nextEnabled) {
+      if (!state.config.channelAutoComposite) {
+        state.config.channelAutoComposite = {};
+      }
+      state.config.channelAutoComposite[cleaned] = false;
+    }
 
     // Also update active session if currently running
     const matchingKey = Object.keys(state.activeDownloadSessions).find(k => cleanChannelName(k) === cleaned);
     if (matchingKey && state.activeDownloadSessions[matchingKey]) {
-      state.activeDownloadSessions[matchingKey].autoRenderChat = Boolean(enabled);
+      state.activeDownloadSessions[matchingKey].autoRenderChat = nextEnabled;
+      if (!nextEnabled) {
+        state.activeDownloadSessions[matchingKey].autoComposite = false;
+      }
     }
     
     scheduleStateSave();
@@ -427,6 +521,7 @@ export function setupRoutes(app: express.Application) {
     } catch (err) {
       console.error("Failed to save config.json", err);
     }
+    emitConfigDelta(state.config);
     emitSessionsDelta(true);
 
     return res.json({ 
@@ -434,6 +529,52 @@ export function setupRoutes(app: express.Application) {
       channel: cleaned,
       enabled: state.config.channelAutoRender[cleaned],
       config: state.config
+    });
+  });
+
+  app.post("/api/sessions/:channel/auto-composite", async (req, res) => {
+    const { channel } = req.params;
+    const { enabled } = req.body;
+    const cleaned = cleanChannelName(channel);
+    const nextEnabled = Boolean(enabled);
+
+    if (!state.config.channelAutoComposite) {
+      state.config.channelAutoComposite = {};
+    }
+    state.config.channelAutoComposite[cleaned] = nextEnabled;
+
+    // Enabling auto-composite automatically enables auto-render chat
+    if (nextEnabled) {
+      if (!state.config.channelAutoRender) {
+        state.config.channelAutoRender = {};
+      }
+      state.config.channelAutoRender[cleaned] = true;
+    }
+
+    const matchingKey = Object.keys(state.activeDownloadSessions).find(k => cleanChannelName(k) === cleaned);
+    if (matchingKey && state.activeDownloadSessions[matchingKey]) {
+      const activeSession = state.activeDownloadSessions[matchingKey];
+      const mode = activeSession.captureMode || state.config.channelCaptureModes?.[cleaned] || 'both';
+      activeSession.autoComposite = mode === 'both' ? nextEnabled : false;
+      if (nextEnabled && mode !== 'video_only') {
+        activeSession.autoRenderChat = true;
+      }
+    }
+
+    scheduleStateSave();
+    try {
+      await saveConfigAtomic(state.config);
+    } catch (err) {
+      console.error("Failed to save config.json", err);
+    }
+    emitConfigDelta(state.config);
+    emitSessionsDelta(true);
+
+    return res.json({
+      success: true,
+      channel: cleaned,
+      enabled: state.config.channelAutoComposite[cleaned],
+      config: state.config,
     });
   });
 
@@ -543,7 +684,7 @@ export function setupRoutes(app: express.Application) {
     
     addLog(`[Manual] Force ending stream for ${channel} and triggering stitching...`);
     const sessionData = { ...activeSession };
-    await stopActiveDownload(channel);
+    await stopActiveDownload(channel, { capturePostStreamChatTail: true });
     
     triggerFinalizeFlow(sessionData, channel);
     
@@ -670,13 +811,14 @@ export function setupRoutes(app: express.Application) {
 
   app.post("/api/channels/splice-game", async (req, res) => {
     try {
-      const { channel, action, clipScope, clipMinutes, leadingBufferMinutes } = req.body;
+      const { channel, action, clipScope, clipMinutes, leadingBufferMinutes, subsumeCurrentGame } = req.body;
       if (!channel) return res.status(400).json({ error: "Channel is required" });
       const result = await manualSpliceGame(channel, {
         action,
         clipScope,
         clipMinutes: clipMinutes !== undefined ? Number(clipMinutes) : undefined,
-        leadingBufferMinutes: leadingBufferMinutes !== undefined ? Number(leadingBufferMinutes) : undefined
+        leadingBufferMinutes: leadingBufferMinutes !== undefined ? Number(leadingBufferMinutes) : undefined,
+        subsumeCurrentGame: Boolean(subsumeCurrentGame),
       });
       return res.json(result);
     } catch (err: any) {
@@ -750,12 +892,103 @@ export function setupRoutes(app: express.Application) {
   app.post('/api/tasks/dismiss-completed', (req, res) => {
     let count = 0;
     for (const [id, task] of Object.entries(state.activeTasks)) {
-      if (task.status === 'success' || (!task.actionRequired && task.status !== 'running') || (task.actions && task.actions.some(a => a.value === 'dismiss') && task.status !== 'running')) {
+      if (task.status === 'running' || task.status === 'paused') {
+        continue;
+      }
+      if (task.status === 'success' || !task.actionRequired || (task.actions && task.actions.some(a => a.value === 'dismiss'))) {
         removeTask(id);
         count++;
       }
     }
     return res.json({ success: true, count });
+  });
+
+  app.post('/api/tasks/queue/pause', (req, res) => {
+    setProcessingQueuePaused(true);
+    return res.json({
+      success: true,
+      processingQueuePaused: isProcessingQueuePaused(),
+      queuedHeavyJobsCount: getQueuedHeavyJobsCount(),
+    });
+  });
+
+  app.post('/api/tasks/queue/resume', (req, res) => {
+    setProcessingQueuePaused(false, { resumePausedActiveJobs: true });
+    return res.json({
+      success: true,
+      processingQueuePaused: isProcessingQueuePaused(),
+      queuedHeavyJobsCount: getQueuedHeavyJobsCount(),
+    });
+  });
+
+  app.post('/api/tasks/:taskId/pause', async (req, res) => {
+    const { taskId } = req.params;
+    const task = state.activeTasks[taskId];
+    if (!task) {
+      return res.status(404).json({ error: "Task not found" });
+    }
+
+    const isComposite =
+      taskId.startsWith('composite_') ||
+      Boolean(task.activeCompositeTaskId);
+    const isChatRender =
+      taskId.startsWith('render_') ||
+      Boolean(task.activeRenderTaskId);
+
+    if (isComposite) {
+      const result = await pauseCompositeTask(task.activeCompositeTaskId || taskId);
+      if (!result.ok) {
+        return res.status(400).json({ error: result.error || "Unable to pause composite job." });
+      }
+      return res.json({ success: true });
+    }
+
+    if (isChatRender) {
+      const result = await pauseChatRenderTask(task.activeRenderTaskId || taskId);
+      if (!result.ok) {
+        return res.status(400).json({ error: result.error || "Unable to pause chat render job." });
+      }
+      return res.json({ success: true });
+    }
+
+    return res.status(400).json({ error: "This task does not support pausing." });
+  });
+
+  app.post('/api/tasks/:taskId/resume', async (req, res) => {
+    const { taskId } = req.params;
+    const task = state.activeTasks[taskId];
+    if (!task) {
+      return res.status(404).json({ error: "Task not found" });
+    }
+
+    const isComposite =
+      taskId.startsWith('composite_') ||
+      Boolean(task.activeCompositeTaskId);
+    const isChatRender =
+      taskId.startsWith('render_') ||
+      Boolean(task.activeRenderTaskId);
+
+    if (isComposite) {
+      const result = await resumeCompositeTask(task.activeCompositeTaskId || taskId, {
+        unpauseQueue: true,
+      });
+      if (!result.ok) {
+        return res.status(400).json({ error: result.error || "Unable to resume composite job." });
+      }
+      return res.json({ success: true });
+    }
+
+    if (isChatRender) {
+      const result = await resumeChatRenderTask(task.activeRenderTaskId || taskId, {
+        unpauseQueue: true,
+      });
+      if (!result.ok) {
+        return res.status(400).json({ error: result.error || "Unable to resume chat render job." });
+      }
+      return res.json({ success: true });
+    }
+
+    return res.status(400).json({ error: "This task does not support resuming." });
   });
 
   app.post('/api/tasks/:taskId/action', async (req, res) => {
@@ -793,7 +1026,8 @@ export function setupRoutes(app: express.Application) {
         if (captureMode !== 'chat_only') {
           backfillVod(task.channelLogin!, task.streamId!, task.folderPath!, {
             mode: 'full',
-            chapters
+            chapters,
+            enableSeamlessMerge: true
           }).catch(err => {
             addLog(`[Backfill] Unhandled error: ${err.message}`);
           });
@@ -818,7 +1052,8 @@ export function setupRoutes(app: express.Application) {
           backfillVod(task.channelLogin!, task.streamId!, task.folderPath!, {
             mode: 'current_game',
             startOffsetSec: finalStartOffset,
-            gameName: currentGameName
+            gameName: currentGameName,
+            enableSeamlessMerge: true
           }).catch(err => {
             addLog(`[Backfill] Unhandled error: ${err.message}`);
           });
@@ -873,7 +1108,7 @@ export function setupRoutes(app: express.Application) {
     }
 
     if (action === 'open_folder') {
-      const folderToOpen = task.folderPath || getResolvedSavePath();
+      const folderToOpen = task.exportFolderPath || task.folderPath || getResolvedSavePath();
       const result = await openFolderInOs(folderToOpen);
       if (!result.success) {
         addLog(`[Explorer] Could not open folder for task ${taskId}: ${result.error}`);
@@ -948,6 +1183,7 @@ export function setupRoutes(app: express.Application) {
       };
 
       const { segments, width, height } = req.body;
+      const hasPipelineStages = Boolean(task.pipelineStages && task.pipelineStages.length > 0);
       if (segments !== undefined) {
         if (!Array.isArray(segments) || segments.length === 0) {
           return res.status(400).json({ error: "segments must be a non-empty array" });
@@ -958,22 +1194,39 @@ export function setupRoutes(app: express.Application) {
           height: sanitizeDimension(s?.height, fallbackH)
         }));
 
-        startChatRenderMultiple(task.channelLogin, task.folderPath, sanitizedSegments).catch(err => {
+        startChatRenderMultiple(task.channelLogin, task.folderPath, sanitizedSegments, {
+          autoCompositeOverride: false,
+          pipelineTaskId: hasPipelineStages && sanitizedSegments.length === 1 ? taskId : undefined,
+        }).catch(err => {
           addLog(`[Render] Unhandled error: ${err.message}`);
         });
       } else {
         const validW = sanitizeDimension(width, fallbackW);
         const validH = sanitizeDimension(height, fallbackH);
 
-        startChatRenderMultiple(task.channelLogin, task.folderPath, [{ filename: '', width: validW, height: validH }]).catch(err => {
+        startChatRenderMultiple(task.channelLogin, task.folderPath, [{ filename: '', width: validW, height: validH }], {
+          autoCompositeOverride: false,
+          pipelineTaskId: hasPipelineStages ? taskId : undefined,
+        }).catch(err => {
           addLog(`[Render] Unhandled error: ${err.message}`);
         });
       }
       return res.json({ success: true });
     }
 
-    if (action === 'cancel_render' || (action === 'cancel' && taskId.startsWith('render_'))) {
-      abortChatProcess(taskId);
+    if (
+      action === 'cancel_render' ||
+      (action === 'cancel' && (taskId.startsWith('render_') || Boolean(task.activeRenderTaskId)))
+    ) {
+      abortChatProcess(task.activeRenderTaskId || taskId);
+      return res.json({ success: true });
+    }
+
+    if (
+      action === 'cancel' &&
+      (taskId.startsWith('composite_') || Boolean(task.activeCompositeTaskId))
+    ) {
+      abortCompositeJob(task.activeCompositeTaskId || taskId);
       return res.json({ success: true });
     }
 
@@ -982,7 +1235,149 @@ export function setupRoutes(app: express.Application) {
       return res.json({ success: true });
     }
 
+    if (
+      action === 'toggle_auto_delete' &&
+      (taskId.startsWith('composite_') || Boolean(task.activeCompositeTaskId))
+    ) {
+      const nextVal = toggleCompositeAutoDelete(task.activeCompositeTaskId || taskId);
+      if (nextVal === null) {
+        return res.status(404).json({ error: "Composite job not found or already completed." });
+      }
+      return res.json({ success: true, autoDeleteInputs: nextVal });
+    }
+
     res.status(400).json({ error: "Unknown task action" });
+  });
+
+  // Phase 2: Headless Video + Chat Compositor Endpoints
+  app.get("/api/compositor/encoders", async (req, res) => {
+    try {
+      const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+      const probe = await probeCompositorEncoders(state.config?.tdPath, refresh);
+      return res.json(probe);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || "Failed to probe GPU encoders." });
+    }
+  });
+
+  app.get("/api/compositor/pairs", (req, res) => {
+    try {
+      const folder = typeof req.query.folder === "string" ? req.query.folder : undefined;
+      const scan = scanCompositorFolders(folder);
+      return res.json(scan);
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to scan compositor folders." });
+    }
+  });
+
+  app.post("/api/compositor/probe", async (req, res) => {
+    try {
+      const { videoPath, chatPath } = req.body || {};
+      const validVideo = validateMediaFilePath(videoPath, new Set([".mp4", ".mkv", ".mov", ".ts"]), "Gameplay video");
+      const validChat = validateMediaFilePath(chatPath, new Set([".webm", ".mp4", ".mkv", ".mov"]), "Rendered chat video");
+      const [video, chat] = await Promise.all([
+        probeMediaInfo(validVideo, state.config?.tdPath),
+        probeMediaInfo(validChat, state.config?.tdPath),
+      ]);
+      return res.json({ video, chat });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to probe media files." });
+    }
+  });
+
+  app.post("/api/compositor/preview", async (req, res) => {
+    try {
+      const payload = (req.body || {}) as CompositorPreviewRequest;
+      const preview = await generateCompositePreviewFrame(payload);
+      return res.json(preview);
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to render preview frame." });
+    }
+  });
+
+  app.post("/api/compositor/start", async (req, res) => {
+    try {
+      const payload = (req.body || {}) as CompositorJobRequest;
+      const result = await enqueueCompositeJob(payload);
+      return res.json({ success: true, ...result });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to enqueue composite export." });
+    }
+  });
+
+  app.post("/api/compositor/profiles", async (req, res) => {
+    try {
+      const { gameName, layout, remove } = req.body || {};
+      const cleanName = typeof gameName === "string" ? gameName.trim() : "";
+      if (!cleanName) {
+        return res.status(400).json({ error: "gameName is required." });
+      }
+      const comp = sanitizeCompositorConfig(state.config.compositor);
+      const nextProfiles: CompositorGameProfile[] = comp.gameProfiles.filter(
+        (p) => p.gameName.trim().toLowerCase() !== cleanName.toLowerCase()
+      );
+      if (!remove) {
+        nextProfiles.push({
+          gameName: cleanName,
+          ...sanitizeCompositorLayout(layout, comp.defaultLayout),
+        });
+      }
+      comp.gameProfiles = nextProfiles;
+      await saveConfigAtomic({ ...state.config, compositor: comp });
+      return res.json({ success: true, gameProfiles: comp.gameProfiles, config: state.config });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to save compositor profile." });
+    }
+  });
+
+  app.post("/api/compositor/counters", async (req, res) => {
+    try {
+      const { channelLogin, displayName, nextStreamNumber, gameKey, gameLabel, nextGameStreamNumber } =
+        req.body || {};
+      const cleaned = cleanChannelName(channelLogin || displayName || "");
+      if (!cleaned) {
+        return res.status(400).json({ error: "channelLogin is required." });
+      }
+      const comp = sanitizeCompositorConfig(state.config.compositor);
+      const existing = comp.channelCounters[cleaned] || {
+        channelLogin: cleaned,
+        displayName: (displayName || cleaned).trim(),
+        nextStreamNumber: 1,
+        games: {},
+      };
+      if (typeof displayName === "string" && displayName.trim()) {
+        existing.displayName = displayName.trim();
+      }
+      const parsedStream = parseInt(String(nextStreamNumber), 10);
+      if (Number.isFinite(parsedStream) && parsedStream >= 1) {
+        existing.nextStreamNumber = parsedStream;
+      }
+      const gSlug = normalizeGameSlug(gameKey || gameLabel || "");
+      if (gSlug) {
+        const parsedGame = parseInt(String(nextGameStreamNumber), 10);
+        existing.games[gSlug] = {
+          displayName: (gameLabel || existing.games[gSlug]?.displayName || gSlug).trim(),
+          nextStreamNumber:
+            Number.isFinite(parsedGame) && parsedGame >= 1
+              ? parsedGame
+              : existing.games[gSlug]?.nextStreamNumber || 1,
+        };
+      }
+      comp.channelCounters[cleaned] = existing;
+      await saveConfigAtomic({ ...state.config, compositor: comp });
+      return res.json({ success: true, channelCounters: comp.channelCounters, config: state.config });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to update stream counters." });
+    }
+  });
+
+  app.post("/api/compositor/open-export-folder", async (req, res) => {
+    const exportDir = getResolvedExportPath();
+    try {
+      await fs.promises.mkdir(exportDir, { recursive: true });
+    } catch {}
+    const result = await openFolderInOs(exportDir);
+    return res.json(result);
   });
 
   // VOD Browser Endpoints
@@ -1101,6 +1496,210 @@ export function setupRoutes(app: express.Application) {
     res.json({ success: true, message: `Manual chat render started for ${path.basename(trimmedPath)}` });
   });
 
+  // Chat Renderer Studio Endpoints (v6.10.0+)
+  app.get("/api/chat-render/capabilities", async (req, res) => {
+    try {
+      const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+      const caps = await probeChatRenderCapabilities(refresh);
+      return res.json(caps);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || "Failed to probe ChatRenderCLI capabilities." });
+    }
+  });
+
+  app.get("/api/chat-render/archives", async (req, res) => {
+    try {
+      const folder = typeof req.query.folder === "string" ? req.query.folder : undefined;
+      const result = await scanChatRenderArchives(folder);
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to scan chat archives." });
+    }
+  });
+
+  app.post("/api/chat-render/inspect", async (req, res) => {
+    try {
+      const filePath = req.body?.filePath;
+      const item = await inspectSingleChatArchive(filePath);
+      return res.json({ item });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to inspect chat archive." });
+    }
+  });
+
+  app.post("/api/chat-render/preview", async (req, res) => {
+    try {
+      const payload = (req.body || {}) as ChatPreviewRequest;
+      const result = await generateChatPreview(payload);
+      return res.json(result);
+    } catch (err: any) {
+      if (err?.code === "PREVIEW_CANCELLED") {
+        return res.status(499).json({ cancelled: true, error: "Preview cancelled." });
+      }
+      return res.status(400).json({ error: err?.message || "Failed to generate chat preview." });
+    }
+  });
+
+  app.post("/api/chat-render/preview/cancel", (req, res) => {
+    const clientId = typeof req.body?.previewClientId === "string" ? req.body.previewClientId : "default";
+    const cancelled = cancelChatPreview(clientId);
+    return res.json({ success: true, cancelled });
+  });
+
+  app.get("/api/chat-render/preview-media/:previewId", (req, res) => {
+    const artifact = getPreviewArtifactById(req.params.previewId);
+    if (!artifact) {
+      return res.status(404).json({ error: "Preview media expired or not found." });
+    }
+
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Accept-Ranges", "bytes");
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && artifact.mimeType.startsWith("video/")) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (!match) {
+        res.status(416).setHeader("Content-Range", `bytes */${artifact.sizeBytes}`);
+        return res.end();
+      }
+      const start = match[1] ? parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(artifact.sizeBytes - 1, parseInt(match[2], 10)) : artifact.sizeBytes - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= artifact.sizeBytes) {
+        res.status(416).setHeader("Content-Range", `bytes */${artifact.sizeBytes}`);
+        return res.end();
+      }
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        "Content-Range": `bytes ${start}-${end}/${artifact.sizeBytes}`,
+        "Content-Length": chunkSize,
+        "Content-Type": artifact.mimeType,
+      });
+      const stream = fs.createReadStream(artifact.filePath, { start, end });
+      stream.on("error", () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      return stream.pipe(res);
+    }
+
+    res.writeHead(200, {
+      "Content-Length": artifact.sizeBytes,
+      "Content-Type": artifact.mimeType,
+    });
+    const stream = fs.createReadStream(artifact.filePath);
+    stream.on("error", () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    return stream.pipe(res);
+  });
+
+  app.post("/api/chat-render/batch", async (req, res) => {
+    try {
+      const payload = (req.body || {}) as ChatRenderStudioBatchRequest;
+      if (!Array.isArray(payload.items) || payload.items.length === 0) {
+        return res.status(400).json({ error: "Select at least one chat JSON file to render." });
+      }
+      if (payload.items.length > 50) {
+        return res.status(400).json({ error: "Batch size is limited to 50 files per request." });
+      }
+
+      const fallbackW = state.config.chatRender?.width || 350;
+      const fallbackH = state.config.chatRender?.height || 800;
+      const autoComposite = Boolean(payload.autoComposite);
+      const chatRenderOverrides =
+        payload.chatRenderOverrides && typeof payload.chatRenderOverrides === "object"
+          ? payload.chatRenderOverrides
+          : undefined;
+      const syncOffsetOverride =
+        payload.syncOffsetOverride !== undefined &&
+        payload.syncOffsetOverride !== null &&
+        Number.isFinite(Number(payload.syncOffsetOverride))
+          ? Number(payload.syncOffsetOverride)
+          : null;
+
+      const validatedItems = await Promise.all(
+        payload.items.map(async (item) => {
+          const resolvedPath = validateExistingFilePath(
+            item.filePath,
+            new Set([".json"]),
+            "Chat JSON file"
+          );
+          const inspected = await inspectSingleChatArchive(resolvedPath);
+          const trimStartSec =
+            item.trimStartSec !== undefined &&
+            item.trimStartSec !== null &&
+            Number.isFinite(Number(item.trimStartSec)) &&
+            Number(item.trimStartSec) >= 0
+              ? Number(item.trimStartSec)
+              : null;
+          const trimEndSec =
+            item.trimEndSec !== undefined &&
+            item.trimEndSec !== null &&
+            Number.isFinite(Number(item.trimEndSec)) &&
+            Number(item.trimEndSec) > 0
+              ? Number(item.trimEndSec)
+              : null;
+          if (trimStartSec !== null && trimEndSec !== null && trimEndSec <= trimStartSec) {
+            throw new Error(
+              `Trim end (${trimEndSec}s) must be greater than trim start (${trimStartSec}s) for ${inspected.chatJsonFilename}.`
+            );
+          }
+          return {
+            inspected,
+            width: clampEvenDimension(item.width, inspected.recommendedWidth || fallbackW),
+            height: clampEvenDimension(item.height, inspected.recommendedHeight || fallbackH),
+            trimStartSec,
+            trimEndSec,
+            customOutputName:
+              typeof item.customOutputName === "string" && item.customOutputName.trim()
+                ? item.customOutputName.trim()
+                : undefined,
+          };
+        })
+      );
+
+      for (const entry of validatedItems) {
+        addLog(
+          `[Chat Renderer Studio] Queuing ${entry.inspected.chatJsonFilename} (${entry.width}×${entry.height}${autoComposite ? ", Auto-Composite ON" : ""})...`
+        );
+        startChatRenderMultiple(
+          entry.inspected.channelLogin || "manual",
+          entry.inspected.folderPath,
+          [
+            {
+              filename: entry.inspected.chatJsonFilename,
+              width: entry.width,
+              height: entry.height,
+              trimStartSec: entry.trimStartSec,
+              trimEndSec: entry.trimEndSec,
+              customOutputName: entry.customOutputName,
+            },
+          ],
+          {
+            autoCompositeOverride: autoComposite,
+            chatRenderOverrides,
+            syncOffsetOverride,
+          }
+        ).catch((err) => {
+          addLog(`[Chat Renderer Studio] Render failed for ${entry.inspected.chatJsonFilename}: ${err?.message || err}`);
+        });
+      }
+
+      return res.json({
+        success: true,
+        queuedCount: validatedItems.length,
+        message:
+          validatedItems.length === 1
+            ? `Queued chat render for ${validatedItems[0].inspected.chatJsonFilename}`
+            : `Queued ${validatedItems.length} chat render jobs`,
+      });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to queue batch chat render." });
+    }
+  });
+
   app.post("/api/start", (req, res) => {
     const requestedChannels = req.body.channels;
     const singleChannel = req.body.channel;
@@ -1196,8 +1795,12 @@ export function setupRoutes(app: express.Application) {
       // 2. Abort all FFmpeg video stitching processes immediately
       abortAllFfmpegProcesses();
 
-      // 3. Abort all TwitchDownloader CLI chat rendering processes immediately
+      // 3. Abort all TwitchDownloader CLI chat rendering & preview processes immediately
       abortAllChatProcesses();
+      abortAllChatPreviewProcesses();
+
+      // 3b. Abort all Headless Compositor FFmpeg jobs immediately
+      abortAllCompositeJobs();
 
       // 4. Cancel all active background tasks so running loops exit immediately
       for (const task of Object.values(state.activeTasks)) {

@@ -16,11 +16,14 @@ import {
   state,
   addLog,
   updateTask,
+  initPipelineTask,
+  updatePipelineStage,
   removeTask,
   cleanChannelName,
   PROJECT_ROOT,
   getResolvedSavePath,
   getChatRenderDimensionsForGame,
+  formatLocalDateYYYYMMDD,
 } from "./state";
 import {
   twitchAxios,
@@ -30,8 +33,8 @@ import {
   getSourceMediaPlaylistUrl,
   inspectMp4InitBuffer,
 } from "./twitch";
-import { fetchThirdPartyEmotes } from "./emotes";
 import { downloadTargetVodChatSlice, startChatRenderMultiple } from "./chat";
+import { getNegativeSyncTailPadSec } from "./chatCompiler";
 import { updateSessionManifest } from "./sessionManifest";
 import { enqueueCompilationJob } from "./video";
 
@@ -513,7 +516,7 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
 
   const vodItem = await getSingleVodCatalogItem(cleanVodId);
   const channelLogin = cleanChannelName(vodItem.channelLogin || req.channelLogin || "channel");
-  const vodDateStr = (vodItem.createdAt || new Date().toISOString()).split("T")[0];
+  const vodDateStr = formatLocalDateYYYYMMDD(vodItem.createdAt);
   const folderName = `${channelLogin}_${vodDateStr}_v${cleanVodId}`;
   const folderPath = path.join(baseSavePath, folderName);
 
@@ -659,12 +662,7 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
     try {
       // Fast-path: Chat Only mode skips HLS playlist & segment fetching completely
       if (captureMode === "chat_only") {
-        let preloadedEmotes: any[] = [];
-        if (vodItem.streamerId) {
-          try {
-            preloadedEmotes = await fetchThirdPartyEmotes(vodItem.streamerId);
-          } catch {}
-        }
+        const preloadedEmotes: any[] = [];
 
         const generatedChatFiles: {
           filename: string;
@@ -772,7 +770,8 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
               filename: f.filename,
               width: f.width,
               height: f.height,
-            }))
+            })),
+            { autoCompositeOverride: false }
           ).catch((err) => {
             addLog(`[VOD Browser Auto-Render Error] ${err.message}`);
           });
@@ -868,13 +867,7 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
         });
       }
 
-      // Preload 3rd-party emotes once for the channel across all slices
-      let preloadedEmotes: any[] = [];
-      if (captureMode === "both" && vodItem.streamerId) {
-        try {
-          preloadedEmotes = await fetchThirdPartyEmotes(vodItem.streamerId);
-        } catch {}
-      }
+      const preloadedEmotes: any[] = [];
 
       // Precompute cumulative segment start times from true #EXTINF durations (Rule 9)
       const segStartOffsets: number[] = new Array(segments.length);
@@ -930,6 +923,10 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
         const chatFilename = `${slice.outputBaseName}.json`;
         const chatOutPath = path.join(folderPath, chatFilename);
 
+        const vodTotalBoundSec = Math.max(totalLen, Math.ceil(runningSec));
+        const vodTrailingSyncPadSec = getNegativeSyncTailPadSec(Boolean(vodMapUri));
+        const chatSliceEndSec = Math.min(vodTotalBoundSec, actualSliceEndSec + vodTrailingSyncPadSec);
+
         const chatPromise =
           captureMode === "both"
             ? downloadTargetVodChatSlice({
@@ -938,11 +935,11 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
                 streamerId: vodItem.streamerId,
                 vodTitle: vodItem.title,
                 vodCreatedAt: vodItem.createdAt,
-                vodTotalLengthSec: Math.max(totalLen, Math.ceil(runningSec)),
+                vodTotalLengthSec: vodTotalBoundSec,
                 gameName: slice.gameName,
                 outputFilePath: chatOutPath,
                 startOffsetSec: actualSliceStartSec,
-                endOffsetSec: actualSliceEndSec,
+                endOffsetSec: chatSliceEndSec,
                 targetDurationSec: Math.max(1, Math.round(actualSliceDurationSec)),
                 preloadedThirdPartyEmotes: preloadedEmotes,
                 isCancelled,
@@ -1043,30 +1040,20 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
           normalizedSlices.length === 1
             ? taskId
             : `stitch_vod_${cleanVodId}_p${sIdx + 1}_${Date.now()}`;
+        const willRenderSlice = captureMode !== "video_only" && Boolean(req.autoRenderChat);
+        const willCompositeSlice =
+          captureMode === "both" && Boolean(req.autoRenderChat) && Boolean(req.autoComposite);
 
-        if (stitchTaskId !== taskId) {
-          updateTask(
-            stitchTaskId,
-            `Stitching VOD (${slice.label})`,
-            `Remuxing ${downloadedChunks} segments into MP4...`,
-            "running",
-            false
-          );
-          if (state.activeTasks[stitchTaskId]) {
-            state.activeTasks[stitchTaskId].folderPath = folderPath;
-            state.activeTasks[stitchTaskId].channelLogin = channelLogin;
-            state.activeTasks[stitchTaskId].gameName = slice.gameName;
-            state.activeTasks[stitchTaskId].captureMode = captureMode;
-          }
-        } else {
-          updateTask(
-            taskId,
-            `Stitching VOD (@${channelLogin} · ${slice.label})`,
-            `Remuxing ${downloadedChunks} segments into MP4...`,
-            "running",
-            false
-          );
-        }
+        initPipelineTask(stitchTaskId, {
+          name: slice.label || slice.gameName || `VOD v${cleanVodId}`,
+          channelLogin,
+          folderPath,
+          gameName: slice.gameName,
+          captureMode,
+          includeChatRender: willRenderSlice,
+          includeComposite: willCompositeSlice,
+          initialRemuxDetail: `Remuxing ${downloadedChunks} segments into MP4...`,
+        });
 
         const resolvedDim = getChatRenderDimensionsForGame(slice.gameName, chatFilename);
         const customDimensions =
@@ -1092,26 +1079,36 @@ export async function startVodBrowserDownload(req: VodDownloadRequest): Promise<
           chatFilePath: captureMode === "both" ? chatOutPath : undefined,
           captureMode,
           autoRenderOverride: req.autoRenderChat,
+          autoCompositeOverride: willCompositeSlice,
           customRenderDimensions: customDimensions,
         });
 
-        updateTask(
-          stitchTaskId,
-          `VOD Complete (@${channelLogin} · ${slice.label})`,
-          `Saved ${slice.outputBaseName}.mp4${captureMode === "both" ? " + paired chat JSON" : ""}.`,
-          "success",
-          false,
-          [
-            ...(captureMode !== "video_only" ? [{ label: "Render Chat", value: "render_chat" }] : []),
-            { label: "Open Folder", value: "open_folder" },
-            { label: "Close", value: "dismiss" },
-          ]
+        const currentSliceTask = state.activeTasks[stitchTaskId];
+        const sliceRenderStage = currentSliceTask?.pipelineStages?.find(
+          (s) => s.key === "chat_render"
         );
-        if (state.activeTasks[stitchTaskId]) {
-          state.activeTasks[stitchTaskId].folderPath = folderPath;
-          state.activeTasks[stitchTaskId].channelLogin = channelLogin;
-          state.activeTasks[stitchTaskId].gameName = slice.gameName;
-          state.activeTasks[stitchTaskId].captureMode = captureMode;
+        const sliceRenderActive = Boolean(
+          currentSliceTask?.activeRenderTaskId ||
+            sliceRenderStage?.status === "running" ||
+            sliceRenderStage?.status === "success"
+        );
+        if (!sliceRenderActive && currentSliceTask) {
+          updatePipelineStage(
+            stitchTaskId,
+            "remux",
+            { status: "success", percent: 100 },
+            {
+              status: "success",
+              actionRequired: false,
+              removePendingStagesAfter: "remux",
+              actions: [
+                ...(captureMode !== "video_only"
+                  ? [{ label: "Render Chat", value: "render_chat" }]
+                  : []),
+                { label: "Open Folder", value: "open_folder" },
+              ],
+            }
+          );
         }
       }
 

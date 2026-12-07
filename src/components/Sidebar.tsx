@@ -1,9 +1,9 @@
 import React from "react";
-import { Activity, Film, HardDrive, Settings, Terminal, Tv } from "lucide-react";
+import { Activity, Clapperboard, Film, HardDrive, MessageSquare, Settings, Terminal, Tv } from "lucide-react";
 import type { SystemHealth } from "../types";
 import { formatBytes, formatUptime } from "../utils/formatters";
 
-export type AppTab = "dashboard" | "vod_browser" | "settings" | "logs";
+export type AppTab = "dashboard" | "vod_browser" | "chat_renderer" | "compositor" | "settings" | "logs";
 
 interface SidebarProps {
   activeTab: AppTab;
@@ -32,7 +32,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               VOD Automator
             </h1>
             <p className="text-xs text-purple-400 font-mono tabular-nums font-medium">
-              v6.2.7
+              v6.10.2
             </p>
           </div>
         </div>
@@ -62,6 +62,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <Film className="w-4.5 h-4.5" />
           <span>VOD Browser</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectTab("chat_renderer")}
+          className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+            activeTab === "chat_renderer"
+              ? "bg-purple-600/10 text-purple-400 border border-purple-500/20"
+              : "text-gray-400 hover:bg-white/5 hover:text-white border border-transparent"
+          }`}
+        >
+          <MessageSquare className="w-4.5 h-4.5" />
+          <span>Chat Renderer</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectTab("compositor")}
+          className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+            activeTab === "compositor"
+              ? "bg-purple-600/10 text-purple-400 border border-purple-500/20"
+              : "text-gray-400 hover:bg-white/5 hover:text-white border border-transparent"
+          }`}
+        >
+          <Clapperboard className="w-4.5 h-4.5" />
+          <span>Video Compositor</span>
         </button>
         <button
           type="button"

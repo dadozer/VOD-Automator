@@ -3,8 +3,8 @@ import path from "path";
 import axios from "axios";
 import checkDiskSpace from "check-disk-space";
 import { Parser } from "m3u8-parser";
-import { ActiveDownloadSession, SessionGame, CaptureMode } from "../types";
-import { state, addLog, updateTask, removeTask, scheduleStateSave, cleanChannelName, PROJECT_ROOT, getResolvedSavePath, getChatRenderDimensionsForChatFile } from "./state";
+import { ActiveDownloadSession, SessionGame, CaptureMode, PrependSegmentSource } from "../types";
+import { state, addLog, updateTask, initPipelineTask, updatePipelineStage, resolveAutoPipelineFlags, removeTask, scheduleStateSave, cleanChannelName, PROJECT_ROOT, getResolvedSavePath, getChatRenderDimensionsForChatFile, formatLocalDateYYYYMMDD } from "./state";
 import { 
   twitchAxios, 
   fetchChannelStreamStatus, 
@@ -13,8 +13,22 @@ import {
   getSourceMediaPlaylistUrl, 
   inspectMp4InitBuffer
 } from "./twitch";
-import { startLiveChatDownload, startChatRenderMultiple, flushPendingChatWrites } from "./chat";
-import { sealMasterChatFileFromJournal, hasChatSource, flushBroadcastEventWrites } from "./chatCompiler";
+import {
+  startLiveChatDownload,
+  startChatRenderMultiple,
+  flushPendingChatWrites,
+  forceReconnectLiveChat,
+  backfillChatGap,
+  abortChatProcess,
+} from "./chat";
+import { abortCompositeJob } from "./compositor";
+import {
+  sealMasterChatFileFromJournal,
+  hasChatSource,
+  flushBroadcastEventWrites,
+  getEffectiveRenderSyncOffsetSec,
+  getNegativeSyncTailPadSec,
+} from "./chatCompiler";
 import {
   updateSessionManifest,
   appendSegmentTimelineEntry,
@@ -22,12 +36,22 @@ import {
   getSignedElapsedDurationBetweenChunks,
   getAverageSegmentDuration,
   clearSessionManifestMemoryCache,
+  isSessionHevcOrFmp4FromManifest,
+  resolveChunkBroadcastOffsetSec,
 } from "./sessionManifest";
 import { enqueueCompilationJob } from "./video";
 import { backfillVod, promptMidStreamVodBackfill } from "./vodBackfill";
+import {
+  scheduleLiveGapPatch,
+  abortPendingGapPatchesForChannel,
+  waitForPendingGapPatches,
+} from "./seamlessBridge";
 import { emitSessionsDelta } from "./eventBus";
+import { refreshPowerGuard, type SystemWakeInfo } from "./powerGuard";
 
 export { backfillVod, promptMidStreamVodBackfill };
+
+const AUTO_HEAL_MAX_GAP_SEC = 300; // < 5 minutes auto-heals silently while live; >= 5 minutes prompts user
 
 export const DISK_WARNING_THRESHOLD_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB
 export const DISK_CRITICAL_THRESHOLD_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
@@ -362,7 +386,7 @@ export async function checkStreamStatus() {
                 addLog(`[Recovery Warning] Failed to refresh stalled playlist for ${channelLogin}: ${err.message}`);
               });
             }
-            if (!activeSession.playlistPollInterval && !(activeSession as any).isStopped) {
+            if (!activeSession.playlistPollInterval && !(activeSession as any).isStopped && !(activeSession as any).isVideoStopped) {
               activeSession.playlistPollInterval = setTimeout(() => pollPlaylist(channelLogin), 2000) as any;
             }
             if (sessionCaptureMode !== 'video_only') {
@@ -387,10 +411,16 @@ export async function checkStreamStatus() {
             
             if (lastGame && lastGame.isAwaitingNextGame) {
               const prevFallbackName = lastGame.gameName;
+              const wasSubsuming = Boolean(lastGame.isSubsumingIntoNextGame);
               lastGame.gameName = newGame;
               lastGame.isAwaitingNextGame = false;
+              lastGame.isSubsumingIntoNextGame = false;
               activeSession.currentGame = newGame;
-              addLog(`[Game Change] Broadcaster updated category to "${newGame}". Assigned pending segment (started at chunk ${lastGame.startChunk}, fallback "${prevFallbackName}", ${lastGame.customLeadingBufferMins ?? (state.config.gameSwitchBufferMins ?? 5) * 2}m leading buffer) to "${newGame}".`);
+              if (wasSubsuming) {
+                addLog(`[Game Change] Broadcaster updated category to "${newGame}". Subsumed entire "${prevFallbackName}" segment (from chunk ${lastGame.startChunk}, offset ${formatTimestamp(lastGame.startTimeOffset || 0)}) into "${newGame}" without splitting.`);
+              } else {
+                addLog(`[Game Change] Broadcaster updated category to "${newGame}". Assigned pending segment (started at chunk ${lastGame.startChunk}, fallback "${prevFallbackName}", ${lastGame.customLeadingBufferMins ?? (state.config.gameSwitchBufferMins ?? 5) * 2}m leading buffer) to "${newGame}".`);
+              }
               scheduleStateSave();
             } else {
               // Maintain max sequence number in memory during active session
@@ -419,8 +449,10 @@ export async function checkStreamStatus() {
                     gameName: newGame,
                     startChunk: maxChunk,
                     startTimeOffset: timeOffsetSeconds,
+                    originalStartTimeOffset: timeOffsetSeconds,
                     startTimeMs: now
                   });
+                  activeSession.lastPart1BackfillPaths = [];
                 }
               } else {
                 // Valid game change
@@ -434,8 +466,10 @@ export async function checkStreamStatus() {
                   gameName: newGame,
                   startChunk: maxChunk,
                   startTimeOffset: timeOffsetSeconds,
+                  originalStartTimeOffset: timeOffsetSeconds,
                   startTimeMs: now
                 });
+                activeSession.lastPart1BackfillPaths = [];
               }
               activeSession.currentGame = newGame;
               scheduleStateSave();
@@ -467,6 +501,11 @@ export async function checkStreamStatus() {
 
         if (activeSession.missingCount === 1) {
           addLog(`[Stream] Stream offline detected for @${channelLogin}. Entering ${graceMins}m grace period before automatic finalization...`);
+          // Strict live-only anti-muting guard: abort any pending automatic VOD gap downloads immediately when offline
+          abortPendingGapPatchesForChannel(
+            channelLogin,
+            "Broadcast entered offline grace period before live VOD edge caught up"
+          );
         } else if (activeSession.missingCount % 4 === 0 && activeSession.missingCount < maxGraceChecks) {
           const remainingMins = Math.max(1, Math.round((maxGraceChecks - activeSession.missingCount) * 15 / 60));
           addLog(`[Stream] Stream offline for @${channelLogin} (${remainingMins}m grace period remaining before finalization)...`);
@@ -480,7 +519,7 @@ export async function checkStreamStatus() {
             : 'video stitching & chat slicing';
           addLog(`[Stream] Stream @${channelLogin} exceeded ${graceMins}m grace period. Concluding broadcast and triggering finalization (${finalizeDesc})...`);
           const sessionData = { ...activeSession };
-          await stopActiveDownload(channelLogin);
+          await stopActiveDownload(channelLogin, { capturePostStreamChatTail: true });
           
           triggerFinalizeFlow(sessionData, channelLogin);
         }
@@ -533,8 +572,8 @@ export async function checkStreamStatus() {
 
   export async function startDownloadSession(channelLogin: string, stream: any, twitchId: string) {
     const streamId = stream.id;
-    const createdAt = stream.createdAt ? new Date(stream.createdAt).toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
-    const folderName = `${channelLogin}_${createdAt}_${streamId}`;
+    const createdAt = formatLocalDateYYYYMMDD(stream.createdAt);
+    let folderName = `${channelLogin}_${createdAt}_${streamId}`;
 
     let targetSavePath = getResolvedSavePath();
     try {
@@ -553,6 +592,23 @@ export async function checkStreamStatus() {
       }
       state.config.savePath = "downloads";
       scheduleStateSave();
+    }
+
+    // Resume guard: if an existing folder for the same channel + streamId already exists
+    // (for instance, created under UTC date prior to local-date normalization), reuse it
+    // instead of splitting the active broadcast into a second folder.
+    if (!fs.existsSync(path.join(targetSavePath, folderName))) {
+      try {
+        const entries = await fs.promises.readdir(targetSavePath, { withFileTypes: true });
+        const escapedChannel = channelLogin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const escapedStreamId = String(streamId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const existingPattern = new RegExp(`^${escapedChannel}_\\d{4}-\\d{2}-\\d{2}_${escapedStreamId}$`, "i");
+        const existingDir = entries.find((e) => e.isDirectory() && existingPattern.test(e.name));
+        if (existingDir) {
+          folderName = existingDir.name;
+          addLog(`[Session] Reusing existing stream folder "${folderName}" for stream ${streamId}.`);
+        }
+      } catch {}
     }
 
     // Pre-flight storage capacity check (< 20 GB warning, < 5 GB critical abort)
@@ -608,8 +664,10 @@ export async function checkStreamStatus() {
     }
 
 
-    const titlesPath = path.join(folderPath, "Broadcast Titles.txt");
-    await fs.promises.appendFile(titlesPath, `[${new Date().toLocaleTimeString()}] ${stream.title}\n`);
+    if (stream.title && typeof stream.title === "string" && stream.title.trim()) {
+      const titlesPath = path.join(folderPath, "Broadcast Titles.txt");
+      await fs.promises.appendFile(titlesPath, `[${new Date().toLocaleTimeString()}] ${stream.title.trim()}\n`);
+    }
 
     const segmentsFile = path.join(folderPath, "failed_segments.txt");
 
@@ -657,6 +715,10 @@ export async function checkStreamStatus() {
       videoStartTimeMs: videoStartTimeMs,
       commentsWritten: 0,
       autoRenderChat: state.config.channelAutoRender?.[channelLogin] ?? state.config.autoRenderChat ?? false,
+      autoComposite:
+        captureMode === 'both' &&
+        Boolean(state.config.channelAutoRender?.[channelLogin] ?? state.config.autoRenderChat ?? false) &&
+        Boolean(state.config.channelAutoComposite?.[channelLogin] ?? state.config.compositor?.autoComposite ?? false),
       captureMode
     };
 
@@ -726,10 +788,85 @@ export async function checkStreamStatus() {
         addLog(`[Backfill] Stream just started, no backfill needed.`);
       }
       emitSessionsDelta(true);
+      refreshPowerGuard();
     } else {
       initFailureCooldowns[channelLogin] = Date.now() + 45000; // 45s cooldown before retrying initialization
       addLog(`Failed to initialize download session for ${channelLogin} (media playlist not available). Retrying next cycle.`);
       stopActiveDownload(channelLogin);
+    }
+  }
+
+  /**
+   * Called by powerGuard when a wall-clock jump (>15s) indicates the PC woke from OS sleep/suspend.
+   * Immediately reconnects dead IRC/Hermes sockets, triggers surgical VOD chat gap-fill (preserving
+   * 100% live IRC + Hermes events), refreshes expired Usher playlist tokens, marks sessions for
+   * gap recovery, and runs an immediate stream status/category check.
+   */
+  export function handleSystemWake(info: SystemWakeInfo): void {
+    const activeEntries = Object.entries(state.activeDownloadSessions).filter(
+      ([, session]) => session && !(session as any).isStopped
+    );
+
+    if (activeEntries.length === 0) {
+      addLog(`[System Wake] No active recording sessions at wake time.`);
+    } else {
+      for (const [channelLogin, session] of activeEntries) {
+        session.lastSleepGap = info;
+        const broadcastStartMs = session.streamCreatedAtMs || session.videoStartTimeMs || info.sleepStartedAtMs;
+        const gapStartOffsetSec = Math.max(0, Math.floor((info.sleepStartedAtMs - broadcastStartMs) / 1000));
+        const gapEndOffsetSec = Math.max(gapStartOffsetSec + 1, Math.ceil((info.wokeAtMs - broadcastStartMs) / 1000));
+
+        // 1. Immediately force-reconnect live IRC + Hermes sockets and queue surgical VOD chat gap-fill
+        if (session.captureMode !== "video_only") {
+          forceReconnectLiveChat(channelLogin);
+          session.lastChatGapFillAtMs = Date.now();
+          backfillChatGap(channelLogin, gapStartOffsetSec, gapEndOffsetSec, "os_sleep").catch((err: any) => {
+            addLog(`[Chat Gap Fill] Wake recovery error for @${channelLogin}: ${err?.message || err}`);
+          });
+        }
+
+        // 2. For Chat-Only sessions, chat gap-fill is the full recovery
+        if (session.captureMode === "chat_only") {
+          addLog(
+            `[System Wake] Chat-Only session @${channelLogin} recovered from ${info.sleepDurationSec}s sleep. Live IRC/Hermes reconnected and surgical VOD chat gap-fill queued (${formatTimestamp(gapStartOffsetSec)} – ${formatTimestamp(gapEndOffsetSec)}).`
+          );
+          session.isResumingFromRestart = false;
+          continue;
+        }
+
+        // 3. For Video sessions ('both' / 'video_only'), flag resumption check, refresh expired Usher token, and nudge poll
+        session.isResumingFromRestart = true;
+        addLog(
+          `[System Wake] Active video session @${channelLogin} woke after ${info.sleepDurationSec}s sleep. Refreshing Usher playlist token and inspecting live edge for missed segments...`
+        );
+
+        refreshMediaPlaylist(channelLogin)
+          .catch((err: any) => {
+            addLog(`[System Wake] Playlist refresh notice for @${channelLogin}: ${err?.message || err}`);
+          })
+          .finally(() => {
+            const current = state.activeDownloadSessions[channelLogin];
+            if (current && !(current as any).isStopped && !(current as any).isVideoStopped && !current.isPollingActive) {
+              if (current.playlistPollInterval) {
+                clearTimeout(current.playlistPollInterval);
+                current.playlistPollInterval = null;
+              }
+              current.playlistPollInterval = setTimeout(() => pollPlaylist(channelLogin), 500) as any;
+            }
+          });
+      }
+    }
+
+    // Immediately verify live/offline & game category status in case streams ended or switched games during sleep
+    if (state.config.isMonitoring && !isCheckingStatus) {
+      isCheckingStatus = true;
+      checkStreamStatus()
+        .catch((err: any) => {
+          addLog(`[System Wake] Post-wake status check error: ${err?.message || err}`);
+        })
+        .finally(() => {
+          isCheckingStatus = false;
+        });
     }
   }
 
@@ -806,16 +943,16 @@ export function handleSessionResumeGap(
     currentGameIndex: session.games ? session.games.length - 1 : 0
   };
 
-  addLog(`[Resumption Gap] Stream gap of ${missingCount} segments (~${missingSec}s) detected on @${channelLogin} during downtime. Prompting user for recovery action (Option 2 default in 60s)...`);
+  addLog(`[Resumption Gap] Large stream gap of ${missingCount} segments (~${missingSec}s) detected on @${channelLogin}. Prompting user for recovery action (Seamless Live-VOD Patch default in 60s)...`);
 
   updateTask(
     taskId,
-    `Session Resumed with Lost Segments (@${channelLogin})`,
-    `Interrupted during downtime: ${missingCount} segments (~${missingSec}s) missing for "${currentGameName}". Auto-selecting Option 2 (VOD Backfill) in ${countdownSec}s.`,
+    `Large Recording Gap Detected (@${channelLogin})`,
+    `${missingCount} segments (~${formatTimestamp(missingSec)}) missed during "${currentGameName}". Seamless Live-VOD Patch keeps all pre-gap live footage and patches only the gap losslessly while the stream is live (single continuous file, no post-stream muted VOD). Auto-selecting Seamless Patch in ${countdownSec}s.`,
     "running",
     true,
     [
-      { label: "Option 2: VOD Backfill Current Game (Default - Zero Lost Content)", value: "resume_vod_backfill" },
+      { label: "Option 2: Seamless Live-VOD Patch (Single File, Default)", value: "resume_vod_backfill" },
       { label: "Option 1: Stitch Live (Accept Gap)", value: "resume_stitch_gap" }
     ]
   );
@@ -902,6 +1039,7 @@ export async function executeResumeVodBackfill(
       gameName: session.currentGame || 'Unknown',
       startChunk: 0,
       startTimeOffset: 0,
+      originalStartTimeOffset: 0,
       startTimeMs: session.streamCreatedAtMs || Date.now()
     }];
   }
@@ -910,62 +1048,61 @@ export async function executeResumeVodBackfill(
   const currentGame = session.games[currentGameIndex];
   const gameName = currentGame.gameName || session.currentGame || 'Current Game';
 
-  addLog(`[Recovery] Executing Option 2 for @${channelLogin}: Deleting interrupted live segments for "${gameName}" and backfilling from VOD...`);
+  const avgSegDur = getAverageSegmentDuration(session.folderPath, 2.0);
+  const missingChunkCount =
+    task?.missingChunkCount ||
+    session.resumptionGap?.missingChunkCount ||
+    Math.max(1, resumeSeq - preGapSeq - 1);
+  const estimatedMissingSec =
+    session.resumptionGap?.estimatedMissingSec ||
+    Math.max(2, Math.round(missingChunkCount * avgSegDur));
 
-  // 1. Delete live segments previous to the resumption for ONLY the current game
-  let deletedCount = 0;
-  const startChunkToDelete = currentGame.startChunk;
-  if (preGapSeq >= startChunkToDelete) {
-    for (let seq = startChunkToDelete; seq <= preGapSeq; seq++) {
-      const fileName = `seq_${String(seq).padStart(8, '0')}.ts`;
-      const filePath = path.join(session.folderPath, fileName);
-      try {
-        if (fs.existsSync(filePath)) {
-          await fs.promises.unlink(filePath);
-          deletedCount++;
-        }
-      } catch (e) {}
-      session.downloadedSegments.delete(seq);
-    }
-    addLog(`[Recovery] Cleaned up ${deletedCount} interrupted live segments (seq_${startChunkToDelete} to seq_${preGapSeq}) for "${gameName}".`);
+  // Preserve ALL pre-gap live chunks on disk and schedule a lossless keyframe-fingerprinted
+  // live-only VOD bridge strictly for the missed gap window [preGapSeq -> resumeSeq].
+  const resolvedPre = resolveChunkBroadcastOffsetSec({
+    folderPath: session.folderPath,
+    baseSeq: session.firstSeqNum ?? 0,
+    targetSeq: preGapSeq,
+    baseOffsetSec: session.initialJoinOffsetSec ?? 0,
+    broadcastStartMs: session.streamCreatedAtMs || session.videoStartTimeMs,
+    fallbackAvgDur: avgSegDur,
+    gapAdjustments: session.gapAdjustments || [],
+  });
+  const gapStartOffsetSec = Math.max(0, resolvedPre.offsetSec + avgSegDur);
+  const gapEndOffsetSec = gapStartOffsetSec + estimatedMissingSec;
+
+  // Ensure surgical VOD chat gap-fill is queued (if not already triggered on OS wake / gap detection)
+  if (
+    session.captureMode !== "video_only" &&
+    (!session.lastChatGapFillAtMs || Date.now() - session.lastChatGapFillAtMs > 90_000)
+  ) {
+    session.lastChatGapFillAtMs = Date.now();
+    backfillChatGap(channelLogin, Math.floor(gapStartOffsetSec), Math.ceil(gapEndOffsetSec), "resumption_backfill").catch((err: any) => {
+      addLog(`[Chat Gap Fill] Error: ${err?.message || err}`);
+    });
   }
 
-  // 2. Determine backfill start offset BEFORE advancing currentGame boundaries to the resumption edge
-  const gameStartOffsetSec = Math.max(0, Math.floor(
-    currentGameIndex === 0 
-      ? 0 
-      : (currentGame.startTimeOffset || 0)
-  ));
-  const broadcastStartMs = session.streamCreatedAtMs || session.videoStartTimeMs || Date.now();
-  const resumptionOffsetSec = Math.max(0, Math.floor((Date.now() - broadcastStartMs) / 1000));
-  const backfillEndOffsetSec = resumptionOffsetSec + 6;
-
-  // 3. Advance the current game's start boundary to the resumption edge so subsequent live recording forms Part 2
-  currentGame.startChunk = resumeSeq;
-  currentGame.startTimeMs = Date.now();
-  currentGame.startTimeOffset = resumptionOffsetSec;
-
-  addLog(`[Recovery] Requesting VOD Backfill for "${gameName}" from ${formatTimestamp(gameStartOffsetSec)} to ${formatTimestamp(backfillEndOffsetSec)} (~6s overlap for manual editing)...`);
+  addLog(
+    `[Recovery] Executing Seamless Live-VOD Patch for "${gameName}" on @${channelLogin}: preserving all pre-gap live chunks and bridging seq ${preGapSeq}→${resumeSeq} (~${estimatedMissingSec}s at ${formatTimestamp(Math.floor(gapStartOffsetSec))}–${formatTimestamp(Math.ceil(gapEndOffsetSec))}) losslessly while live...`
+  );
 
   removeTask(taskId);
   scheduleStateSave();
 
-  // 4. Trigger standalone VOD backfill download and stitching
-  backfillVod(channelLogin, session.streamId, session.folderPath, {
-    mode: 'current_game',
-    startOffsetSec: gameStartOffsetSec,
-    endOffsetSec: backfillEndOffsetSec,
-    gameName: `${gameName} (Part 1 - Pre-Resumption)`,
-    outputSuffix: 'part1',
-    isResumptionBackfill: true
-  }).catch(err => {
-    addLog(`[Recovery Backfill Error] ${err.message}`);
+  scheduleLiveGapPatch({
+    channelLogin,
+    preGapSeq,
+    postGapSeq: resumeSeq,
+    missingChunkCount,
+    estimatedMissingSec,
+    gapStartOffsetSec,
+    gapEndOffsetSec,
   });
 }
 
   export async function pollPlaylist(channelLogin: string) {
     const session = state.activeDownloadSessions[channelLogin];
-    if (!session || (session as any).isStopped) return;
+    if (!session || (session as any).isStopped || (session as any).isVideoStopped) return;
 
     // Track active polling state so status checks do not trigger false session recoveries
     session.isPollingActive = true;
@@ -986,7 +1123,7 @@ export async function executeResumeVodBackfill(
         current.isPollingActive = false;
         current.lastPollTimestampMs = Date.now();
       }
-      if (current && !(current as any).isStopped) {
+      if (current && !(current as any).isStopped && !(current as any).isVideoStopped) {
         if (current.playlistPollInterval) {
           clearTimeout(current.playlistPollInterval);
           current.playlistPollInterval = null;
@@ -1203,18 +1340,82 @@ export async function executeResumeVodBackfill(
         session.playlistConsecutiveErrors = 0;
       }
 
+      // Detect opaque CDN segment URLs (e.g. 1440p/Enhanced Broadcasting) immediately so tighter 1300ms polling activates before any gap occurs
+      if (!session.hasOpaqueSegmentUrls && segments && segments.length > 0) {
+        const firstUri = segments[0]?.uri || "";
+        const hasSeqNumInUri = firstUri && new RegExp(`${mediaSequence}(-unmuted)?\\.(ts|mp4)`).test(firstUri);
+        if (session.isFmp4 || (firstUri && !hasSeqNumInUri)) {
+          session.hasOpaqueSegmentUrls = true;
+        }
+      }
+
       const isFirstPollAfterRestart = Boolean(session.isResumingFromRestart);
+
+      const triggerChatGapFillIfNeeded = (missingSec: number, reason: string) => {
+        if (session.captureMode === "video_only") return;
+        const now = Date.now();
+        if (session.lastChatGapFillAtMs && now - session.lastChatGapFillAtMs < 60_000) {
+          return; // Already triggered by OS wake recovery or a recent gap
+        }
+        session.lastChatGapFillAtMs = now;
+        const broadcastStartMs = session.streamCreatedAtMs || session.videoStartTimeMs || now;
+        const estNowOffsetSec = Math.max(0, Math.floor((now - broadcastStartMs) / 1000));
+        const gapStartSec = Math.max(0, estNowOffsetSec - Math.max(10, Math.round(missingSec)));
+        backfillChatGap(channelLogin, gapStartSec, estNowOffsetSec, reason).catch((err: any) => {
+          addLog(`[Chat Gap Fill] Error queuing gap fill for @${channelLogin}: ${err?.message || err}`);
+        });
+      };
+
+      const dispatchLiveGapRecovery = (
+        preGapSeq: number,
+        postGapSeq: number,
+        missingChunkCount: number,
+        estMissingSec: number,
+        reason: string
+      ) => {
+        if (estMissingSec >= 4) {
+          triggerChatGapFillIfNeeded(estMissingSec, reason);
+        }
+        if (session.captureMode === "chat_only") return;
+
+        const avgSegDur = getAverageSegmentDuration(session.folderPath, 2.0);
+        const resolvedPre = resolveChunkBroadcastOffsetSec({
+          folderPath: session.folderPath,
+          baseSeq: session.firstSeqNum ?? 0,
+          targetSeq: preGapSeq,
+          baseOffsetSec: session.initialJoinOffsetSec ?? 0,
+          broadcastStartMs: session.streamCreatedAtMs || session.videoStartTimeMs,
+          fallbackAvgDur: avgSegDur,
+          gapAdjustments: session.gapAdjustments || [],
+        });
+        const gapStartOffsetSec = Math.max(0, resolvedPre.offsetSec + avgSegDur);
+        const gapEndOffsetSec = gapStartOffsetSec + Math.max(2, estMissingSec);
+
+        if (estMissingSec < AUTO_HEAL_MAX_GAP_SEC) {
+          scheduleLiveGapPatch({
+            channelLogin,
+            preGapSeq,
+            postGapSeq,
+            missingChunkCount,
+            estimatedMissingSec: Math.max(2, estMissingSec),
+            gapStartOffsetSec,
+            gapEndOffsetSec,
+          });
+        } else {
+          handleSessionResumeGap(channelLogin, preGapSeq, postGapSeq, missingChunkCount);
+        }
+      };
 
       if (session.highestSeq !== -1 && mediaSequence > session.highestSeq + 1) {
         const missingCount = mediaSequence - (session.highestSeq + 1);
         const lastSeqBeforeGap = session.highestSeq;
         if (missingCount > 30) {
-          addLog(`[Recovery] Detected gap of ${missingCount} segments (stream advanced while offline/restarting). Skipping expired live segments to lock on live edge.`);
+          const avgSegDur = getAverageSegmentDuration(session.folderPath, 2.0);
+          const estMissingSec = Math.round(missingCount * avgSegDur);
+          addLog(`[Recovery] Detected gap of ${missingCount} segments (~${estMissingSec}s) on @${channelLogin} (stream advanced during sleep/outage/restart). Locking onto live edge and launching seamless recovery...`);
           session.highestSeq = mediaSequence - 1;
-          if (isFirstPollAfterRestart || session.isResumingFromRestart) {
-            session.isResumingFromRestart = false;
-            handleSessionResumeGap(channelLogin, lastSeqBeforeGap, mediaSequence, missingCount);
-          }
+          session.isResumingFromRestart = false;
+          dispatchLiveGapRecovery(lastSeqBeforeGap, mediaSequence, missingCount, estMissingSec, "stream_gap");
         } else {
           const sampleUri = segments[0]?.uri || "";
           let testReplaced = sampleUri.replace(new RegExp(`${mediaSequence}(-unmuted)?\\.(ts|mp4)`), `0$1.$2`);
@@ -1227,20 +1428,20 @@ export async function executeResumeVodBackfill(
           if (!canConstructMissingUrls) {
             // Enhanced Broadcasting & modern CloudFront live edges use opaque per-segment token URLs (e.g. .../v1/segment/CpYD...mp4?dna=...)
             // where sequence numbers are not embedded in the URL. Never fetch segments[0] under fake sequence numbers.
-            addLog(`[Recovery] Detected ${missingCount} expired live segment(s) (${session.highestSeq + 1}–${mediaSequence - 1}) outside active playlist window (opaque CDN token URLs). Advancing to live edge.`);
+            session.hasOpaqueSegmentUrls = true;
+            const estMissingSec = Math.max(2, Math.round(missingCount * estMissingSegDur));
+            addLog(`[Recovery] Detected ${missingCount} expired live segment(s) (~${estMissingSec}s, ${session.highestSeq + 1}–${mediaSequence - 1}) outside active playlist window (opaque CDN token URLs). Advancing to live edge and scheduling seamless live-VOD gap heal...`);
             for (let i = session.highestSeq + 1; i < mediaSequence; i++) {
               session.downloadedSegments.add(i);
               session.videoDurationSeconds = (session.videoDurationSeconds || 0) + estMissingSegDur;
               if (session.segmentsFile) {
                 const { gameName, timestamp } = getGameRelativeTimestampInfo(session, i);
-                await fs.promises.appendFile(session.segmentsFile, `Seq: ${i} - Game: "${gameName}" - Timestamp: ${timestamp} - Expired before poll (opaque CDN URL)\n`).catch(() => {});
+                await fs.promises.appendFile(session.segmentsFile, `Seq: ${i} - Game: "${gameName}" - Timestamp: ${timestamp} - Expired before poll (opaque CDN URL; queued live-VOD bridge)\n`).catch(() => {});
               }
             }
             session.highestSeq = mediaSequence - 1;
-            if (isFirstPollAfterRestart || session.isResumingFromRestart) {
-              session.isResumingFromRestart = false;
-              handleSessionResumeGap(channelLogin, lastSeqBeforeGap, mediaSequence, missingCount);
-            }
+            session.isResumingFromRestart = false;
+            dispatchLiveGapRecovery(lastSeqBeforeGap, mediaSequence, missingCount, estMissingSec, "opaque_gap");
           } else {
             addLog(`[Recovery] Detected ${missingCount} missing segments. Attempting recovery...`);
             const recoveryPromises: Promise<boolean>[] = [];
@@ -1294,7 +1495,16 @@ export async function executeResumeVodBackfill(
                   handleSessionResumeSuccess(channelLogin);
                 } else {
                   const failedCount = results.filter(r => !r).length;
-                  handleSessionResumeGap(channelLogin, lastSeqBeforeGap, mediaSequence, failedCount);
+                  const estFailSec = Math.max(2, Math.round(failedCount * estMissingSegDur));
+                  dispatchLiveGapRecovery(lastSeqBeforeGap, mediaSequence, failedCount, estFailSec, "recovery_gap");
+                }
+              });
+            } else {
+              Promise.all(recoveryPromises).then(results => {
+                const failedCount = results.filter(r => !r).length;
+                if (failedCount >= 1) {
+                  const estFailSec = Math.max(2, Math.round(failedCount * estMissingSegDur));
+                  dispatchLiveGapRecovery(lastSeqBeforeGap, mediaSequence, failedCount, estFailSec, "recovery_gap");
                 }
               });
             }
@@ -1337,12 +1547,20 @@ export async function executeResumeVodBackfill(
           session.highestSeq = seqNum;
         }
 
-        // Record exact #EXTINF duration in SegmentTimelineIndex (segments.jsonl)
+        // Record exact #EXTINF duration and #EXT-X-PROGRAM-DATE-TIME (UTC ms) in SegmentTimelineIndex (segments.jsonl)
+        const rawPdtObj = (seg as any).dateTimeObject;
+        const parsedPdtMs =
+          rawPdtObj instanceof Date && Number.isFinite(rawPdtObj.getTime())
+            ? rawPdtObj.getTime()
+            : typeof (seg as any).dateTimeString === "string"
+            ? Date.parse((seg as any).dateTimeString)
+            : NaN;
         appendSegmentTimelineEntry(
           session.folderPath,
           seqNum,
           seg.duration || 2.0,
-          Boolean((seg as any).discontinuity)
+          Boolean((seg as any).discontinuity),
+          Number.isFinite(parsedPdtMs) ? parsedPdtMs : undefined
         );
 
         if (!session.downloadedSegments.has(seqNum)) {
@@ -1352,11 +1570,19 @@ export async function executeResumeVodBackfill(
           // Anchor initial join offset and first game start chunk synchronously on first discovered live segment
           if (!session.initialTimelineAnchored && session.chunksDownloaded === 0) {
             session.initialTimelineAnchored = true;
-            const elapsedSinceBroadcastStartSec = Math.max(0, (Date.now() - (session.streamCreatedAtMs || Date.now())) / 1000);
+            const streamStartMs = session.streamCreatedAtMs || Date.now();
+            const elapsedSinceBroadcastStartSec = Math.max(0, (Date.now() - streamStartMs) / 1000);
             const playlistWindowSec = segments.reduce((acc: number, s: any) => acc + (s.duration || 2), 0);
-            const initialJoinOffsetSec = elapsedSinceBroadcastStartSec < 60
-              ? 0
-              : Math.max(0, Math.round(elapsedSinceBroadcastStartSec - playlistWindowSec));
+            let initialJoinOffsetSec = 0;
+            if (elapsedSinceBroadcastStartSec >= 60) {
+              if (Number.isFinite(parsedPdtMs) && parsedPdtMs >= streamStartMs) {
+                // Use Twitch's authoritative EXT-X-PROGRAM-DATE-TIME for the first downloaded chunk so
+                // HLS/HEVC packaging latency is NOT baked into initialJoinOffsetSec (preventing double syncOffset).
+                initialJoinOffsetSec = parseFloat(Math.max(0, (parsedPdtMs - streamStartMs) / 1000).toFixed(3));
+              } else {
+                initialJoinOffsetSec = Math.max(0, Math.round(elapsedSinceBroadcastStartSec - playlistWindowSec));
+              }
+            }
             session.initialJoinOffsetSec = initialJoinOffsetSec;
             session.firstSeqNum = seqNum;
             session.videoDurationSeconds = initialJoinOffsetSec;
@@ -1460,11 +1686,13 @@ export async function executeResumeVodBackfill(
             gameName: lastGame.gameName,
             startChunk: spliceStartChunk,
             startTimeOffset: spliceTimeOffset,
+            originalStartTimeOffset: spliceTimeOffset,
             startTimeMs: spliceStartTimeMs,
             isTimeSplice: true
           };
 
           session.games.push(continuationGame);
+          session.lastPart1BackfillPaths = [];
           scheduleStateSave();
         }
       }
@@ -1514,54 +1742,121 @@ export async function executeResumeVodBackfill(
         }
         emitSessionsDelta();
       }
-      const pollDelayMs = (currentSession?.playlistConsecutiveErrors && currentSession.playlistConsecutiveErrors > 1) ? 6000 : 2500;
+      // Adaptive CMAF/1440p polling & gentler transient backoff to prevent short ISP blips from rolling off Twitch's tight ~10s live playlist window
+      const errs = currentSession?.playlistConsecutiveErrors || 0;
+      const pollDelayMs =
+        errs > 0
+          ? errs === 1
+            ? 1000
+            : errs === 2
+            ? 1800
+            : errs === 3
+            ? 3500
+            : 6000
+          : currentSession?.isFmp4 || currentSession?.hasOpaqueSegmentUrls
+          ? 1300
+          : 2000;
       scheduleNext(pollDelayMs);
     }
   }
 
   export function triggerMidStreamGameExport(session: ActiveDownloadSession, gameIndex: number, channelLogin: string) {
     const pastGame = session.games![gameIndex];
+    const nextGame = session.games?.[gameIndex + 1];
     const exportTaskId = `export_${channelLogin}_${session.streamId}_game_${gameIndex}`;
-    const initialSubtext = session.captureMode === 'chat_only' ? 'Slicing chat segment...' : 'Stitching...';
     const captureMode: CaptureMode = session.captureMode || 'both';
-    updateTask(exportTaskId, `Exporting ${pastGame.gameName} (${channelLogin})`, initialSubtext, "running", false, undefined);
-    
-    enqueueCompilationJob({
-      kind: 'live_segment',
-      taskId: exportTaskId,
-      preserveTaskOnSuccess: true,
-      folderPath: session.folderPath,
+    const { autoRender, autoComposite } = resolveAutoPipelineFlags({
       channelLogin,
-      streamId: session.streamId,
+      folderPath: session.folderPath,
       captureMode,
-      isMidStreamExport: true,
-      games: session.games || [],
-      targetGameIndex: gameIndex,
+      autoRenderOverride: session.autoRenderChat,
+      autoCompositeOverride: session.autoComposite,
+    });
+    const initialSubtext = captureMode === 'chat_only' ? 'Slicing chat segment...' : 'Scanning sequence files...';
+    initPipelineTask(exportTaskId, {
+      name: pastGame.gameName,
+      channelLogin,
+      folderPath: session.folderPath,
       gameName: pastGame.gameName,
-      chatFilePath: session.chatFilePath,
-      videoDurationSeconds: session.videoDurationSeconds,
-      initialJoinOffsetSec: session.initialJoinOffsetSec,
-      firstSeqNum: session.firstSeqNum,
-      streamCreatedAtMs: session.streamCreatedAtMs,
-      gapAdjustments: session.gapAdjustments,
-    }).then((chatFiles) => {
-      updateTask(exportTaskId, `Exported ${pastGame.gameName} (${channelLogin})`, `Saved to ${session.folderPath}`, "success", false, [
-        ...(captureMode !== 'video_only' ? [{ label: "Render Chat", value: "render_chat" }] : []),
-        { label: "Open Folder", value: "open_folder" },
-        { label: "Close", value: "dismiss" }
-      ]);
+      captureMode,
+      includeChatRender: autoRender,
+      includeComposite: autoComposite,
+      initialRemuxDetail: initialSubtext,
+    });
 
+    (async () => {
+      // Wait briefly for any in-flight live VOD gap patches spanning this game before compiling
+      if (captureMode !== 'chat_only') {
+        const bufferMins = state.config.gameSwitchBufferMins ?? 5;
+        const leadChunks =
+          gameIndex === 0
+            ? 0
+            : computeChunkCountForDuration(session.folderPath, pastGame.startChunk, bufferMins * 60, 'backward');
+        const trailChunks = nextGame
+          ? computeChunkCountForDuration(session.folderPath, nextGame.startChunk, bufferMins * 60, 'forward')
+          : 0;
+        const rangeStartSeq = gameIndex === 0 ? 0 : Math.max(0, pastGame.startChunk - leadChunks);
+        const rangeEndSeq = nextGame ? nextGame.startChunk + trailChunks : (session.highestSeq || Number.MAX_SAFE_INTEGER);
+        await waitForPendingGapPatches(session.folderPath, rangeStartSeq, rangeEndSeq, 90_000);
+      }
+
+      return enqueueCompilationJob({
+        kind: 'live_segment',
+        taskId: exportTaskId,
+        preserveTaskOnSuccess: true,
+        folderPath: session.folderPath,
+        channelLogin,
+        streamId: session.streamId,
+        captureMode,
+        isMidStreamExport: true,
+        games: session.games || [],
+        targetGameIndex: gameIndex,
+        gameName: pastGame.gameName,
+        chatFilePath: session.chatFilePath,
+        videoDurationSeconds: session.videoDurationSeconds,
+        initialJoinOffsetSec: session.initialJoinOffsetSec,
+        firstSeqNum: session.firstSeqNum,
+        streamCreatedAtMs: session.streamCreatedAtMs,
+        gapAdjustments: session.gapAdjustments,
+        gapPatches: session.gapPatches,
+      });
+    })().then((chatFiles) => {
+      // If the user queued this segment to be prepended onto the following game while it was still remuxing,
+      // skip auto-rendering/compositing the superseded standalone artifact and remove the dead task card.
+      if (pastGame.mergedIntoNextGame) {
+        addLog(`[Manual Splice] Skipping auto-render for "${pastGame.gameName}" (Segment ${gameIndex + 1}) because it was queued to prepend onto the current game.`);
+        removeTask(exportTaskId);
+        return;
+      }
       const filesArray = Array.isArray(chatFiles) ? chatFiles : [];
-      if (captureMode !== 'video_only' && session.autoRenderChat && filesArray.length > 0) {
+      if (captureMode !== 'video_only' && autoRender && filesArray.length > 0) {
         addLog(`[Auto-Render] Triggering automatic chat render for mid-stream segment ${pastGame.gameName}...`);
         const segments = filesArray.map((f: string) => {
           const resDim = getChatRenderDimensionsForChatFile(path.join(session.folderPath, f), pastGame.gameName);
           return { filename: f, width: resDim.width, height: resDim.height };
         });
         
-        startChatRenderMultiple(channelLogin, session.folderPath, segments).catch((err: any) => {
+        startChatRenderMultiple(channelLogin, session.folderPath, segments, {
+          pipelineTaskId: exportTaskId,
+          autoCompositeOverride: captureMode === 'both' ? autoComposite : false,
+        }).catch((err: any) => {
           addLog(`[Auto-Render] Error: ${err.message}`);
         });
+      } else {
+        updatePipelineStage(
+          exportTaskId,
+          "remux",
+          { status: "success", percent: 100 },
+          {
+            status: "success",
+            actionRequired: false,
+            removePendingStagesAfter: "remux",
+            actions: [
+              ...(captureMode !== 'video_only' ? [{ label: "Render Chat", value: "render_chat" }] : []),
+              { label: "Open Folder", value: "open_folder" },
+            ],
+          }
+        );
       }
     }).catch((err: any) => {
       pastGame.isExported = false;
@@ -1570,10 +1865,11 @@ export async function executeResumeVodBackfill(
   }
 
   export interface ManualSpliceOptions {
-    action?: 'append_previous' | 'extract_clip' | 'split_new_part' | 'await_next_game';
+    action?: 'append_previous' | 'prepend_previous' | 'extract_clip' | 'split_new_part' | 'await_next_game';
     clipScope?: 'whole_game' | 'custom_duration';
     clipMinutes?: number;
     leadingBufferMinutes?: number;
+    subsumeCurrentGame?: boolean;
   }
 
   export async function manualSpliceGame(channelLogin: string, options?: ManualSpliceOptions) {
@@ -1595,6 +1891,189 @@ export async function executeResumeVodBackfill(
     }
 
     const action = options?.action || 'split_new_part';
+
+    // Option 0: Prepend previous game segment onto the front of the current game
+    if (action === 'prepend_previous') {
+      const currentGameIndex = session.games.length - 1;
+      const currentGame = session.games[currentGameIndex];
+
+      // Find the most recent prior segment that has not already been merged
+      let prevIndex = -1;
+      for (let idx = currentGameIndex - 1; idx >= 0; idx--) {
+        if (!session.games[idx].mergedIntoNextGame) {
+          prevIndex = idx;
+          break;
+        }
+      }
+
+      if (prevIndex < 0) {
+        throw new Error(`Cannot prepend previous segment: no eligible prior game segment found in this session.`);
+      }
+
+      const prevGame = session.games[prevIndex];
+
+      // Fast path: previous game has NOT started exporting yet, so all of its raw chunks are still on disk.
+      // Absorb it directly into currentGame in memory with zero extra disk I/O.
+      if (!prevGame.isExported) {
+        const carriedPrepends = Array.isArray(prevGame.prependSources) ? [...prevGame.prependSources] : [];
+        const existingCurrPrepends = Array.isArray(currentGame.prependSources) ? [...currentGame.prependSources] : [];
+
+        currentGame.startChunk = prevGame.startChunk;
+        currentGame.startTimeOffset = prevGame.startTimeOffset;
+        currentGame.originalStartTimeOffset = prevGame.originalStartTimeOffset ?? prevGame.startTimeOffset;
+        currentGame.startTimeMs = prevGame.startTimeMs;
+        currentGame.customLeadingBufferMins = prevGame.customLeadingBufferMins;
+        if (carriedPrepends.length > 0 || existingCurrPrepends.length > 0) {
+          currentGame.prependSources = [...carriedPrepends, ...existingCurrPrepends];
+        }
+
+        session.games.splice(prevIndex, 1);
+        scheduleStateSave();
+        emitSessionsDelta(true);
+
+        addLog(
+          `[Manual Splice] Absorbed unexported segment "${prevGame.gameName}" directly into "${currentGame.gameName}" on @${session.channel} (start shifted to chunk ${currentGame.startChunk}, offset ${formatTimestamp(currentGame.startTimeOffset || 0)}).`
+        );
+
+        return {
+          success: true,
+          mode: 'prepend_previous',
+          inMemoryAbsorb: true,
+          absorbedGameName: prevGame.gameName,
+          gameName: currentGame.gameName,
+        };
+      }
+
+      // Exported path: previous game already exported (or is currently remuxing).
+      // 1. Cancel any active/queued chat render or GPU composite on the dead segment (do NOT cancel an in-flight remux!).
+      const expectedExportTaskId = `export_${cleaned}_${session.streamId}_game_${prevIndex}`;
+      const cleanPrevName = prevGame.gameName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
+      const dateMatch = session.folderPath.match(/_(\d{4}-\d{2}-\d{2})_/);
+      const dateStr = dateMatch ? dateMatch[1] : formatLocalDateYYYYMMDD();
+      const expectedMp4Name = prevGame.exportedMp4Name || `${prevIndex + 1}_${cleanPrevName}_${dateStr}.mp4`;
+      const expectedChatName = prevGame.exportedChatName || `${prevIndex + 1}_${cleanPrevName}_${dateStr}.json`;
+
+      const normalizedSessionFolder = path.resolve(session.folderPath).toLowerCase();
+      const expectedChatStem = expectedChatName.replace(/\.json$/i, '');
+      const matchingTasks = Object.values(state.activeTasks).filter((t) => {
+        if (!t || !t.folderPath) return false;
+        if (path.resolve(t.folderPath).toLowerCase() !== normalizedSessionFolder) return false;
+        if (t.id === expectedExportTaskId) return true;
+        if (t.id.startsWith('download_')) return false;
+        const isRenderOrCompTask = t.id.startsWith('render_') || t.id.startsWith('composite_');
+        if (
+          isRenderOrCompTask &&
+          (t.gameName === prevGame.gameName ||
+            t.name?.includes(prevGame.gameName) ||
+            t.name?.includes(expectedChatStem))
+        ) {
+          return true;
+        }
+        return false;
+      });
+
+      let cancelledDownstream = 0;
+      for (const task of matchingTasks) {
+        const remuxStage = task.pipelineStages?.find((s) => s.key === 'remux');
+        const renderStage = task.pipelineStages?.find((s) => s.key === 'chat_render');
+        const compStage = task.pipelineStages?.find((s) => s.key === 'composite');
+
+        if (
+          task.id.startsWith('render_') ||
+          task.activeRenderTaskId ||
+          (renderStage && ['running', 'pending', 'paused'].includes(renderStage.status))
+        ) {
+          try {
+            abortChatProcess(task.activeRenderTaskId || task.id);
+            cancelledDownstream++;
+          } catch {}
+        }
+        if (
+          task.id.startsWith('composite_') ||
+          task.activeCompositeTaskId ||
+          (compStage && ['running', 'pending', 'paused'].includes(compStage.status))
+        ) {
+          try {
+            abortCompositeJob(task.activeCompositeTaskId || task.id);
+            cancelledDownstream++;
+          } catch {}
+        }
+
+        // If the remux stage is already finished (not actively remuxing), remove the dead card from the dashboard.
+        const isStillRemuxing = remuxStage && (remuxStage.status === 'running' || remuxStage.status === 'pending');
+        if (!isStillRemuxing && state.activeTasks[task.id]) {
+          removeTask(task.id);
+        }
+      }
+
+      // 2. Compute exact boundary metadata for the prepended source
+      const bufferMins = state.config.gameSwitchBufferMins ?? 5;
+      const prevLeadSec =
+        prevGame.customLeadingBufferMins !== undefined &&
+        Number.isFinite(prevGame.customLeadingBufferMins) &&
+        prevGame.customLeadingBufferMins >= 0
+          ? prevGame.customLeadingBufferMins * 60
+          : bufferMins * 60;
+      const prevLeadChunks =
+        prevIndex === 0
+          ? 0
+          : computeChunkCountForDuration(session.folderPath, prevGame.startChunk, prevLeadSec, 'backward');
+      const prevFirstPrepend = prevGame.prependSources?.[0];
+      const resolvedSourceStartChunk = prevFirstPrepend
+        ? prevFirstPrepend.sourceStartChunk
+        : prevIndex === 0
+        ? (session.firstSeqNum ?? 0)
+        : Math.max(0, prevGame.startChunk - prevLeadChunks);
+
+      const trailingBufChunks = computeChunkCountForDuration(
+        session.folderPath,
+        currentGame.startChunk,
+        bufferMins * 60,
+        'forward'
+      );
+      const resolvedSourceEndChunk =
+        prevGame.endChunk !== undefined && prevGame.endChunk >= 0
+          ? prevGame.endChunk
+          : Math.min(session.highestSeq || currentGame.startChunk, currentGame.startChunk + trailingBufChunks);
+
+      const newSource: PrependSegmentSource = {
+        mp4Filename: expectedMp4Name,
+        chatFilename: expectedChatName,
+        sourceGameIndex: prevIndex,
+        sourceGameName: prevGame.gameName,
+        sourceStartChunk: resolvedSourceStartChunk,
+        sourceEndChunk: resolvedSourceEndChunk,
+        sourceStartTimeOffset:
+          prevFirstPrepend?.sourceStartTimeOffset ??
+          prevGame.originalStartTimeOffset ??
+          prevGame.startTimeOffset ??
+          0,
+        sourceStartTimeMs: prevFirstPrepend?.sourceStartTimeMs ?? prevGame.startTimeMs,
+      };
+
+      // Insert at front to keep chronological order if user prepends multiple consecutive dead segments
+      currentGame.prependSources = [newSource, ...(currentGame.prependSources || [])];
+      currentGame.customLeadingBufferMins = 0;
+      prevGame.mergedIntoNextGame = true;
+
+      scheduleStateSave();
+      emitSessionsDelta(true);
+
+      addLog(
+        `[Manual Splice] Queued exported segment "${prevGame.gameName}" (${expectedMp4Name}, chunks ${resolvedSourceStartChunk}-${resolvedSourceEndChunk}) to prepend seamlessly onto "${currentGame.gameName}" on @${session.channel}${
+          cancelledDownstream > 0 ? ` (cancelled ${cancelledDownstream} superseded render/composite job(s))` : ''
+        }.`
+      );
+
+      return {
+        success: true,
+        mode: 'prepend_previous',
+        inMemoryAbsorb: false,
+        absorbedGameName: prevGame.gameName,
+        gameName: currentGame.gameName,
+        mp4Filename: expectedMp4Name,
+      };
+    }
 
     // Option 1: Append extension to previous game
     if (action === 'append_previous') {
@@ -1642,13 +2121,29 @@ export async function executeResumeVodBackfill(
 
       const cleanPrevName = prevGame.gameName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
       const dateMatch = session.folderPath.match(/_(\d{4}-\d{2}-\d{2})_/);
-      const dateStr = dateMatch ? dateMatch[1] : new Date().toISOString().split('T')[0];
+      const dateStr = dateMatch ? dateMatch[1] : formatLocalDateYYYYMMDD();
       const outputBase = `${prevIndex + 1}_${cleanPrevName}_extension_${dateStr}`;
 
       const exportTaskId = `export_${cleaned}_${session.streamId}_extension_${Date.now()}`;
-      const extSubtext = session.captureMode === 'chat_only' ? 'Slicing chat extension...' : 'Stitching extension...';
       const captureMode: CaptureMode = session.captureMode || 'both';
-      updateTask(exportTaskId, `Appending extension to ${prevGame.gameName} (@${session.channel})`, extSubtext, "running", false, undefined);
+      const { autoRender, autoComposite } = resolveAutoPipelineFlags({
+        channelLogin: session.channel,
+        folderPath: session.folderPath,
+        captureMode,
+        autoRenderOverride: session.autoRenderChat,
+        autoCompositeOverride: session.autoComposite,
+      });
+      const extSubtext = captureMode === 'chat_only' ? 'Slicing chat extension...' : 'Remuxing extension...';
+      initPipelineTask(exportTaskId, {
+        name: `${prevGame.gameName} (Extension)`,
+        channelLogin: session.channel,
+        folderPath: session.folderPath,
+        gameName: prevGame.gameName,
+        captureMode,
+        includeChatRender: autoRender,
+        includeComposite: autoComposite,
+        initialRemuxDetail: extSubtext,
+      });
 
       addLog(`[Manual Splice] Appending extension to "${prevGame.gameName}" on @${session.channel} (chunks ${extensionStartChunk} - ${extensionEndChunk}). Current game "${currentGame.gameName}" shifted to chunk ${currentChunk}.`);
       emitSessionsDelta(true);
@@ -1675,22 +2170,34 @@ export async function executeResumeVodBackfill(
         customOutputName: `${outputBase}.ts`,
         customChatOutputName: `${outputBase}.json`,
       }).then((chatFiles) => {
-        updateTask(exportTaskId, `Appended extension to ${prevGame.gameName} (@${session.channel})`, `Saved to ${session.folderPath}`, "success", false, [
-          ...(captureMode !== 'video_only' ? [{ label: "Render Chat", value: "render_chat" }] : []),
-          { label: "Open Folder", value: "open_folder" },
-          { label: "Close", value: "dismiss" }
-        ]);
-
         const filesArray = Array.isArray(chatFiles) ? chatFiles : [];
-        if (captureMode !== 'video_only' && session.autoRenderChat && filesArray.length > 0) {
+        if (captureMode !== 'video_only' && autoRender && filesArray.length > 0) {
           addLog(`[Auto-Render] Triggering automatic chat render for extension segment ${prevGame.gameName}...`);
           const segments = filesArray.map((f: string) => {
             const resDim = getChatRenderDimensionsForChatFile(path.join(session.folderPath, f), prevGame.gameName);
             return { filename: f, width: resDim.width, height: resDim.height };
           });
-          startChatRenderMultiple(session.channel, session.folderPath, segments).catch((err: any) => {
+          startChatRenderMultiple(session.channel, session.folderPath, segments, {
+            pipelineTaskId: exportTaskId,
+            autoCompositeOverride: captureMode === 'both' ? autoComposite : false,
+          }).catch((err: any) => {
             addLog(`[Auto-Render] Error: ${err.message}`);
           });
+        } else {
+          updatePipelineStage(
+            exportTaskId,
+            "remux",
+            { status: "success", percent: 100 },
+            {
+              status: "success",
+              actionRequired: false,
+              removePendingStagesAfter: "remux",
+              actions: [
+                ...(captureMode !== 'video_only' ? [{ label: "Render Chat", value: "render_chat" }] : []),
+                { label: "Open Folder", value: "open_folder" },
+              ],
+            }
+          );
         }
       }).catch((err: any) => {
         addLog(`[Manual Splice Error] Error stitching extension: ${err.message}`);
@@ -1729,13 +2236,29 @@ export async function executeResumeVodBackfill(
 
       const cleanName = (currentGame.gameName || session.currentGame || "Game").replace(/[^a-z0-9]/gi, '_').toLowerCase();
       const dateMatch = session.folderPath.match(/_(\d{4}-\d{2}-\d{2})_/);
-      const dateStr = dateMatch ? dateMatch[1] : new Date().toISOString().split('T')[0];
+      const dateStr = dateMatch ? dateMatch[1] : formatLocalDateYYYYMMDD();
       const timeStr = new Date().toTimeString().split(' ')[0].replace(/:/g, '');
       const outputBase = `clip_${cleanName}_${durationLabel}_${dateStr}_${timeStr}`;
 
       const exportTaskId = `export_${cleaned}_${session.streamId}_clip_${Date.now()}`;
       const captureMode: CaptureMode = session.captureMode || 'both';
-      updateTask(exportTaskId, `Extracting Clip (${durationLabel}) for ${currentGame.gameName} (@${session.channel})`, "Extracting clip...", "running", false, undefined);
+      const { autoRender, autoComposite } = resolveAutoPipelineFlags({
+        channelLogin: session.channel,
+        folderPath: session.folderPath,
+        captureMode,
+        autoRenderOverride: session.autoRenderChat,
+        autoCompositeOverride: session.autoComposite,
+      });
+      initPipelineTask(exportTaskId, {
+        name: `Clip (${durationLabel}) · ${currentGame.gameName}`,
+        channelLogin: session.channel,
+        folderPath: session.folderPath,
+        gameName: currentGame.gameName,
+        captureMode,
+        includeChatRender: autoRender,
+        includeComposite: autoComposite,
+        initialRemuxDetail: "Extracting clip...",
+      });
 
       addLog(`[Manual Splice] Extracting standalone clip "${outputBase}" on @${session.channel} (chunks ${startIdx} - ${endIdx}, ${durationLabel}). Master stream timeline preserved.`);
 
@@ -1762,22 +2285,34 @@ export async function executeResumeVodBackfill(
         customChatOutputName: `${outputBase}.json`,
         skipChunkCleanup: true, // Crucial invariant: never delete chunks during clip extraction!
       }).then((chatFiles) => {
-        updateTask(exportTaskId, `Extracted Clip (${durationLabel}) for ${currentGame.gameName} (@${session.channel})`, `Saved to ${session.folderPath}`, "success", false, [
-          ...(captureMode !== 'video_only' ? [{ label: "Render Chat", value: "render_chat" }] : []),
-          { label: "Open Folder", value: "open_folder" },
-          { label: "Close", value: "dismiss" }
-        ]);
-
         const filesArray = Array.isArray(chatFiles) ? chatFiles : [];
-        if (captureMode !== 'video_only' && session.autoRenderChat && filesArray.length > 0) {
+        if (captureMode !== 'video_only' && autoRender && filesArray.length > 0) {
           addLog(`[Auto-Render] Triggering automatic chat render for standalone clip ${outputBase}...`);
           const segments = filesArray.map((f: string) => {
             const resDim = getChatRenderDimensionsForChatFile(path.join(session.folderPath, f), currentGame.gameName);
             return { filename: f, width: resDim.width, height: resDim.height };
           });
-          startChatRenderMultiple(session.channel, session.folderPath, segments).catch((err: any) => {
+          startChatRenderMultiple(session.channel, session.folderPath, segments, {
+            pipelineTaskId: exportTaskId,
+            autoCompositeOverride: captureMode === 'both' ? autoComposite : false,
+          }).catch((err: any) => {
             addLog(`[Auto-Render] Error: ${err.message}`);
           });
+        } else {
+          updatePipelineStage(
+            exportTaskId,
+            "remux",
+            { status: "success", percent: 100 },
+            {
+              status: "success",
+              actionRequired: false,
+              removePendingStagesAfter: "remux",
+              actions: [
+                ...(captureMode !== 'video_only' ? [{ label: "Render Chat", value: "render_chat" }] : []),
+                { label: "Open Folder", value: "open_folder" },
+              ],
+            }
+          );
         }
       }).catch((err: any) => {
         addLog(`[Manual Splice Error] Error extracting clip: ${err.message}`);
@@ -1786,10 +2321,28 @@ export async function executeResumeVodBackfill(
       return { success: true, mode: 'extract_clip', gameName: currentGame.gameName, outputBase };
     }
 
-    // Option 4: End current game & await next Twitch category switch
+    // Option 4: Await next Twitch category switch (either end & split current game, or subsume it whole)
     if (action === 'await_next_game') {
       const lastIndex = session.games.length - 1;
       const lastGame = session.games[lastIndex];
+
+      // Suboption: Subsume entire current game into the next Twitch category update without splitting
+      if (options?.subsumeCurrentGame) {
+        lastGame.isAwaitingNextGame = true;
+        lastGame.isSubsumingIntoNextGame = true;
+        scheduleStateSave();
+        emitSessionsDelta(true);
+
+        addLog(`[Manual Splice] Marked "${lastGame.gameName}" on @${channelLogin} to be subsumed into the next Twitch category switch (keeping all footage from chunk ${lastGame.startChunk}, offset ${formatTimestamp(lastGame.startTimeOffset || 0)} without splitting).`);
+
+        return {
+          success: true,
+          mode: 'await_next_game',
+          subsumeCurrentGame: true,
+          gameIndex: lastIndex,
+          gameName: lastGame.gameName
+        };
+      }
 
       const currentChunk = session.highestSeq > 0 ? session.highestSeq : 0;
       const timeOffsetSeconds = Math.floor(session.videoDurationSeconds || 0);
@@ -1807,6 +2360,8 @@ export async function executeResumeVodBackfill(
       lastGame.overrideBuffer = true;
       lastGame.isManualSplice = true;
       lastGame.isExported = true;
+      lastGame.isAwaitingNextGame = false;
+      lastGame.isSubsumingIntoNextGame = false;
       lastGame.endChunk = currentChunk;
 
       // Fallback name: "<Previous Game> Part 2" (or increment Part N if already Part N)
@@ -1819,12 +2374,14 @@ export async function executeResumeVodBackfill(
         gameName: fallbackName,
         startChunk: currentChunk,
         startTimeOffset: timeOffsetSeconds,
+        originalStartTimeOffset: timeOffsetSeconds,
         startTimeMs: Date.now(),
         isManualSplice: true,
         isAwaitingNextGame: true,
         customLeadingBufferMins
       };
       session.games.push(pendingNextGame);
+      session.lastPart1BackfillPaths = [];
       scheduleStateSave();
       emitSessionsDelta(true);
 
@@ -1834,6 +2391,7 @@ export async function executeResumeVodBackfill(
       return {
         success: true,
         mode: 'await_next_game',
+        subsumeCurrentGame: false,
         gameIndex: lastIndex,
         gameName: lastGame.gameName,
         fallbackNextGameName: fallbackName,
@@ -1859,10 +2417,12 @@ export async function executeResumeVodBackfill(
       gameName: lastGame.gameName,
       startChunk: currentChunk,
       startTimeOffset: timeOffsetSeconds,
+      originalStartTimeOffset: timeOffsetSeconds,
       startTimeMs: Date.now(),
       isManualSplice: true
     };
     session.games.push(continuationGame);
+    session.lastPart1BackfillPaths = [];
     scheduleStateSave();
     emitSessionsDelta(true);
 
@@ -1913,13 +2473,60 @@ export async function executeResumeVodBackfill(
     return { success: true, gameIndex: indexToExport, gameName: pastGame.gameName };
   }
 
-  export async function stopActiveDownload(channelLogin: string) {
+  export async function stopActiveDownload(
+    channelLogin: string,
+    options?: { capturePostStreamChatTail?: boolean }
+  ) {
     const cleaned = cleanChannelName(channelLogin);
     const matchingKey = Object.keys(state.activeDownloadSessions).find(k => cleanChannelName(k) === cleaned) || channelLogin;
     const session = state.activeDownloadSessions[matchingKey];
     if (session) {
+      // Stop HLS video segment polling immediately and abort any pending automatic VOD gap patches
+      (session as any).isVideoStopped = true;
+      abortPendingGapPatchesForChannel(
+        channelLogin,
+        "Recording stopped before live VOD edge caught up"
+      );
+      if (session.playlistPollInterval) {
+        clearTimeout(session.playlistPollInterval);
+        session.playlistPollInterval = null;
+      }
+
+      // If configured syncOffset is negative (e.g. -7.5s HEVC / -2.5s H.264), ensure we have
+      // captured at least |syncOffset| seconds of trailing chat after stream end / video stop
+      // before disconnecting IRC & Hermes (already satisfied automatically after offline grace).
+      if (
+        options?.capturePostStreamChatTail &&
+        !(session as any).isStopped &&
+        session.captureMode !== 'video_only' &&
+        (session.ircConnected || Boolean(session.chatWs))
+      ) {
+        const isHevc =
+          isSessionHevcOrFmp4FromManifest(session.folderPath, false) ?? Boolean(session.isFmp4);
+        const syncOffset = getEffectiveRenderSyncOffsetSec(isHevc);
+        const targetTailSec = Math.ceil(getNegativeSyncTailPadSec(isHevc));
+        if (targetTailSec > 0) {
+          const alreadyCapturedTailSec = session.offlineDetectedAtMs
+            ? Math.max(0, (Date.now() - session.offlineDetectedAtMs) / 1000)
+            : 0;
+          const remainingTailSec = Math.ceil(targetTailSec - alreadyCapturedTailSec);
+          if (remainingTailSec > 0) {
+            addLog(
+              `[Chat] Capturing ${remainingTailSec}s post-stream chat tail for @${channelLogin} to compensate for ${syncOffset}s render sync offset...`
+            );
+            const waitUntilMs = Date.now() + remainingTailSec * 1000;
+            while (Date.now() < waitUntilMs && !(session as any).isStopped) {
+              await new Promise((r) => setTimeout(r, Math.min(250, Math.max(50, waitUntilMs - Date.now()))));
+            }
+          }
+        }
+      }
+
       (session as any).isStopped = true;
-      if (session.playlistPollInterval) clearTimeout(session.playlistPollInterval);
+      if (session.playlistPollInterval) {
+        clearTimeout(session.playlistPollInterval);
+        session.playlistPollInterval = null;
+      }
       if (session.chatReconnectTimer) {
         clearTimeout(session.chatReconnectTimer);
         session.chatReconnectTimer = null;
@@ -2048,6 +2655,7 @@ export async function executeResumeVodBackfill(
       }
       scheduleStateSave();
       emitSessionsDelta(true);
+      refreshPowerGuard();
     }
   }
 
@@ -2060,25 +2668,64 @@ export async function executeResumeVodBackfill(
   ) {
     const captureMode: CaptureMode = sessionData?.captureMode || state.config.channelCaptureModes?.[cleanChannelName(channelName)] || 'both';
     const isWarning = Boolean(videoError);
-    const taskStatus = isWarning ? "warning" : "success";
-    const statusMsg = isWarning
-      ? `Broadcast processed with video notice: ${videoError}. Chat saved to ${sessionData.folderPath}`
-      : `Saved to ${sessionData.folderPath}`;
+    const { autoRender, autoComposite } = resolveAutoPipelineFlags({
+      channelLogin: channelName,
+      folderPath: sessionData?.folderPath,
+      captureMode,
+      autoRenderOverride: sessionData?.autoRenderChat,
+      autoCompositeOverride:
+        captureMode === 'video_only' || captureMode === 'chat_only'
+          ? false
+          : sessionData?.autoComposite,
+    });
 
-    const taskActions = captureMode === 'video_only'
-      ? [
-          { label: "Open Folder", value: "open_folder" },
-          { label: "Close", value: "dismiss" }
-        ]
-      : [
-          { label: "Render Chat", value: "render_chat" },
-          { label: "Open Folder", value: "open_folder" },
-          { label: "Re-fetch VOD Chat", value: "download_vod_chat" },
-          { label: "Close", value: "dismiss" }
-        ];
+    const finalizeWithoutRender = () => {
+      const taskStatus = isWarning ? "warning" : "success";
+      const taskActions = captureMode === 'video_only'
+        ? [{ label: "Open Folder", value: "open_folder" }]
+        : isWarning
+        ? [
+            { label: "Render Chat", value: "render_chat" },
+            { label: "Open Folder", value: "open_folder" },
+            { label: "Re-fetch VOD Chat", value: "download_vod_chat" },
+          ]
+        : [
+            { label: "Render Chat", value: "render_chat" },
+            { label: "Open Folder", value: "open_folder" },
+          ];
 
-    updateTask(completeTaskId, `Broadcast Complete (${channelName})`, statusMsg, taskStatus, false, taskActions);
-    if (captureMode !== 'video_only' && sessionData.autoRenderChat) {
+      if (state.activeTasks[completeTaskId]?.pipelineStages) {
+        updatePipelineStage(
+          completeTaskId,
+          "remux",
+          {
+            status: isWarning ? "error" : "success",
+            ...(isWarning ? { detail: `Notice: ${videoError}` } : { percent: 100 }),
+          },
+          {
+            status: taskStatus,
+            actionRequired: false,
+            removePendingStagesAfter: "remux",
+            actions: taskActions,
+          }
+        );
+      } else {
+        const statusMsg = isWarning
+          ? `Broadcast processed with video notice: ${videoError}. Chat saved to ${sessionData.folderPath}`
+          : `Saved to ${sessionData.folderPath}`;
+        updateTask(completeTaskId, `Broadcast Complete (${channelName})`, statusMsg, taskStatus, false, taskActions);
+      }
+    };
+
+    if (captureMode !== 'video_only' && autoRender) {
+      if (state.activeTasks[completeTaskId]?.pipelineStages) {
+        updatePipelineStage(
+          completeTaskId,
+          "chat_render",
+          { status: "running", detail: "Preparing chat render...", percent: null },
+          { status: "running" }
+        );
+      }
       addLog(`[Auto-Render] Triggering automatic chat render for ${channelName}...`);
       setTimeout(async () => {
         let jsonFiles: string[] = [];
@@ -2095,25 +2742,104 @@ export async function executeResumeVodBackfill(
         
         if (jsonFiles.length === 0) {
           addLog(`[Render] No unrendered chat JSON found in ${sessionData.folderPath}`);
+          finalizeWithoutRender();
           return;
         }
 
         const segments = jsonFiles.map((f: string) => {
           const resDim = getChatRenderDimensionsForChatFile(path.join(sessionData.folderPath, f), sessionData.currentGame);
-          return { filename: f, width: resDim.width, height: resDim.height };
+          return { filename: f, width: resDim.width, height: resDim.height, gameName: resDim.gameName };
         });
-        
-        startChatRenderMultiple(channelName, sessionData.folderPath, segments).catch((err: any) => {
-          addLog(`[Auto-Render] Error: ${err.message}`);
-        });
-      }, 1000);
+
+        const compositeOverride = captureMode === 'chat_only' ? false : autoComposite;
+
+        if (segments.length === 1) {
+          startChatRenderMultiple(
+            channelName,
+            sessionData.folderPath,
+            [{ filename: segments[0].filename, width: segments[0].width, height: segments[0].height }],
+            {
+              autoCompositeOverride: compositeOverride,
+              pipelineTaskId: completeTaskId,
+            }
+          ).catch((err: any) => {
+            addLog(`[Auto-Render] Error: ${err.message}`);
+          });
+        } else {
+          // Multi-segment conclusion: attach first segment to completeTaskId and spawn 1 unified card per remaining segment
+          segments.forEach((seg, idx) => {
+            let targetPipelineId = completeTaskId;
+            if (idx > 0) {
+              targetPipelineId = `complete_${cleanChannelName(channelName)}_${Date.now()}_seg_${idx}`;
+              const label = seg.gameName || seg.filename.replace(/\.json$/i, "");
+              initPipelineTask(targetPipelineId, {
+                name: label,
+                channelLogin: channelName,
+                folderPath: sessionData.folderPath,
+                gameName: seg.gameName,
+                captureMode,
+                includeChatRender: true,
+                includeComposite: Boolean(compositeOverride),
+                initialRemuxStatus: "success",
+                initialRemuxDetail: "Remux complete",
+              });
+            }
+            startChatRenderMultiple(
+              channelName,
+              sessionData.folderPath,
+              [{ filename: seg.filename, width: seg.width, height: seg.height }],
+              {
+                autoCompositeOverride: compositeOverride,
+                pipelineTaskId: targetPipelineId,
+              }
+            ).catch((err: any) => {
+              addLog(`[Auto-Render] Error: ${err.message}`);
+            });
+          });
+        }
+      }, 600);
+      return;
     }
+
+    finalizeWithoutRender();
   }
 
   export function triggerFinalizeFlow(sessionData: any, channelLogin: string, taskIdSuffix?: string) {
     const completeTaskId = `complete_${channelLogin}_${taskIdSuffix || Date.now()}`;
-    const finalizeSubtext = sessionData?.captureMode === 'chat_only' ? 'Slicing chat segments...' : 'Stitching in progress...';
-    updateTask(completeTaskId, `Broadcast Complete (${channelLogin})`, finalizeSubtext, "running", false, undefined);
+    const captureMode: CaptureMode =
+      sessionData?.captureMode ||
+      state.config.channelCaptureModes?.[cleanChannelName(channelLogin)] ||
+      'both';
+    const { autoRender, autoComposite } = resolveAutoPipelineFlags({
+      channelLogin,
+      folderPath: sessionData?.folderPath,
+      captureMode,
+      autoRenderOverride: sessionData?.autoRenderChat,
+      autoCompositeOverride:
+        captureMode === 'video_only' || captureMode === 'chat_only'
+          ? false
+          : sessionData?.autoComposite,
+    });
+    const unexportedGames = Array.isArray(sessionData?.games)
+      ? sessionData.games.filter((g: SessionGame) => !g.isExported)
+      : [];
+    const segmentTitle =
+      unexportedGames.length === 1
+        ? unexportedGames[0].gameName
+        : unexportedGames.length > 1
+        ? `${unexportedGames[0].gameName} (+${unexportedGames.length - 1} more)`
+        : sessionData?.currentGame || "Broadcast";
+    const finalizeSubtext = captureMode === 'chat_only' ? 'Slicing chat segments...' : 'Scanning sequence files...';
+    initPipelineTask(completeTaskId, {
+      name: segmentTitle,
+      channelLogin,
+      folderPath: sessionData?.folderPath,
+      gameName: unexportedGames[0]?.gameName || sessionData?.currentGame,
+      captureMode,
+      includeChatRender: autoRender,
+      includeComposite: autoComposite,
+      initialRemuxDetail: finalizeSubtext,
+    });
     finalizeLiveDownload(sessionData, completeTaskId, channelLogin);
   }
 
@@ -2141,6 +2867,7 @@ export async function executeResumeVodBackfill(
         firstSeqNum: sessionData.firstSeqNum,
         streamCreatedAtMs: sessionData.streamCreatedAtMs,
         gapAdjustments: sessionData.gapAdjustments,
+        gapPatches: sessionData.gapPatches,
       });
     } catch (err: any) {
       videoError = err?.message || "Stitching failed";
